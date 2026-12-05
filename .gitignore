@@ -1,0 +1,5 @@
+*.bak
+*.crx
+*.pem
+*.zip
+.[c]laude/
