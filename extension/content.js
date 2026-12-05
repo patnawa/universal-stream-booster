@@ -14,7 +14,10 @@
     drainBufferSec: 3,        // buffer this low AND filling slower than real time => step down
     stepUpWaitMs: 30000,      // trouble-free time before trying one level higher
     stepUpMaxWaitMs: 300000,  // a failed step-up doubles the wait, up to this
-    droppedFrameRatio: 0.15,  // >15% dropped frames over 5s => the PC cannot decode this level
+    droppedFrameRatio: 0.15,  // a 5s window with >15% dropped frames is "bad"
+    droppedFrameWindows: 3,   // this many bad windows in a row => the PC cannot decode this level
+    cpuRetryMs: 120000,       // then try the higher level again after this long (doubles on failure)
+    cpuRetryMaxMs: 900000,
     startupHold: false,       // true = also pause at startup to fill the deep buffer
     targetBufferSec: 45,      // startup hold target (only with startupHold)
     resumeBufferSec: 15,      // rebuffer target after a stall
@@ -50,7 +53,7 @@
   //  - start immediately; only hold when playback really stalls, then refill
   //    to resumeBufferSec in one pause instead of stuttering
   //  - quality = highest level the screen can show, minus steps taken for a
-  //    slow network (recoverable) or a PC that drops frames (sticky)
+  //    slow network or a PC that keeps dropping frames (both retried later)
 
   // ---- State ---------------------------------------------------------------
   let hud = null;
@@ -68,6 +71,7 @@
     ladder: 1, pos: 0,              // usable distinct heights / current rung
     stalls: [], lastTrouble: -1e9, lastStep: -1e9, lastStepUp: -1e9, lastSeek: -1e9,
     upWait: 0, drainTicks: 0, endHist: [], fq: null, maxShown: 0, upBitrate: 0, bwDeferAt: 0,
+    badWins: 0, lastVh: 0, vhChangedAt: -1e9, cpuWait: 0, lastCpuUp: -1e9,
   };
 
   // ---- Helpers --------------------------------------------------------------
@@ -456,7 +460,9 @@
       if (now - S.lastStepUp < 30000) S.upWait = Math.min(S.upWait * 2, CFG.stepUpMaxWaitMs);
     } else {
       S.decodeDrop++;
+      if (now - S.lastCpuUp < 60000) S.cpuWait = Math.min(S.cpuWait * 2, CFG.cpuRetryMaxMs);
     }
+    S.badWins = 0;
     S.lastStep = now; S.stalls = []; S.drainTicks = 0; S.fq = null; S.bwDeferAt = 0;
     applyQuality(true);
     return true;
@@ -514,19 +520,33 @@
       }
     }
 
-    // Decode: the PC is dropping frames at this resolution. Sticky for this
-    // video -- the hardware will not get faster.
-    if (!document.hidden && settled && v.getVideoPlaybackQuality) {
-      const q = v.getVideoPlaybackQuality();
-      if (!S.fq) {
-        S.fq = { d: q.droppedVideoFrames, t: q.totalVideoFrames, at: now };
-      } else if (now - S.fq.at >= 5000) {
-        const dd = q.droppedVideoFrames - S.fq.d, dt = q.totalVideoFrames - S.fq.t;
-        S.fq = { d: q.droppedVideoFrames, t: q.totalVideoFrames, at: now };
-        if (dt >= 60 && dd / dt > CFG.droppedFrameRatio) stepDown('decode');
-      }
-    } else {
-      S.fq = null;
+    // Decode: the PC cannot keep up with this resolution. Dropped frames are a
+    // noisy signal -- every resolution switch, seek, off-screen scroll or >1x
+    // speed produces a burst -- so only sustained dropping on a visible,
+    // normal-speed, settled picture counts.
+    const vh = v.videoHeight;
+    if (vh !== S.lastVh) { S.lastVh = vh; S.vhChangedAt = now; }
+    let watchable = !document.hidden && settled && v.getVideoPlaybackQuality &&
+      v.playbackRate <= 1.01 && now - S.vhChangedAt > 10000;
+    if (watchable) {
+      const r = v.getBoundingClientRect();
+      watchable = r.height > 0 && r.bottom > r.height * 0.5 && r.top < window.innerHeight - r.height * 0.5;
+    }
+    if (!watchable) { S.fq = null; S.badWins = 0; return; }
+    const q = v.getVideoPlaybackQuality();
+    if (!S.fq) {
+      S.fq = { d: q.droppedVideoFrames, t: q.totalVideoFrames, at: now };
+    } else if (now - S.fq.at >= 5000) {
+      const dd = q.droppedVideoFrames - S.fq.d, dt = q.totalVideoFrames - S.fq.t;
+      S.fq = { d: q.droppedVideoFrames, t: q.totalVideoFrames, at: now };
+      S.badWins = (dt >= 60 && dd / dt > CFG.droppedFrameRatio) ? S.badWins + 1 : 0;
+      if (S.badWins >= CFG.droppedFrameWindows) { stepDown('decode'); return; }
+    }
+    // Not permanent: after a clean stretch, try the higher level again.
+    if (S.decodeDrop > 0 && S.badWins === 0 && now - S.lastStep > S.cpuWait) {
+      S.decodeDrop--;
+      S.lastStep = now; S.lastCpuUp = now; S.fq = null;
+      applyQuality(true);
     }
   }
 
@@ -569,6 +589,7 @@
     S.netDrop = 0; S.decodeDrop = 0; S.ladder = 1; S.pos = 0;
     S.stalls = []; S.drainTicks = 0; S.endHist = []; S.fq = null;
     S.upWait = CFG.stepUpWaitMs; S.maxShown = 0; S.bwDeferAt = 0;
+    S.badWins = 0; S.lastVh = 0; S.cpuWait = CFG.cpuRetryMs;
     S.userWantsPlay = !v.paused && !v.ended;
     // found mid-playback (extension loaded late, or took over from another
     // video): don't yank it. A video adopted on its own first 'play' still gates.
