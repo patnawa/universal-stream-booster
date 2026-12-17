@@ -62,6 +62,7 @@ extension.
 | `resumeBufferSec` | `15` | Buffer to refill before resuming after a stall. |
 | `minDurationSec` | `60` | Never hold videos shorter than this. |
 | `showHud` | `true` | Show the stats badge. |
+| `hudPosition` | `top-left` | Corner for the badge: `top-left`, `top-right`, `bottom-left`, `bottom-right`. |
 
 ## Keeping the two copies in sync
 

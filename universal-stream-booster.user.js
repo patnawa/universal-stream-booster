@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Universal Stream Booster
 // @namespace    https://github.com/patnawa/universal-stream-booster
-// @version      3.2
+// @version      3.3
 // @description  Autodetects the main video on any site, picks the best sustainable quality, rebuffers cleanly on stalls, shows a stats HUD
 // @match        *://*/*
 // @grant        none
@@ -10,7 +10,7 @@
 (function () {
   'use strict';
   if (window.__universalStreamBooster) return; // never double-install in one frame
-  window.__universalStreamBooster = 5;
+  window.__universalStreamBooster = 6;
 
   // ---- Tunables -----------------------------------------------------------
   const CFG = {
@@ -37,6 +37,8 @@
     adaptive: true,           // scale the gate with measured bandwidth
     resumeAfterBuffer: true,  // auto-resume once the buffer target is reached
     showHud: true,            // floating stats badge (quality + buffer)
+    hudPosition: 'top-left',  // top-left | top-right | bottom-left | bottom-right
+                              // (the bottom corners sit on top of most players' controls)
     tickMs: 1000,             // HUD/gate tick, only runs while playing or holding
     maxPlayerBindTries: 20,   // stop looking for a player API after this many ticks
     // --- main-video autodetection ---
@@ -81,6 +83,7 @@
     stalls: [], lastTrouble: -1e9, lastStep: -1e9, lastStepUp: -1e9, lastSeek: -1e9,
     upWait: 0, drainTicks: 0, endHist: [], fq: null, maxShown: 0, upBitrate: 0, bwDeferAt: 0,
     badWins: 0, lastVh: 0, vhChangedAt: -1e9, cpuWait: 0, lastCpuUp: -1e9,
+    resumeAt: 0, noGate: false,     // resume watchdog / holds disabled for this video
   };
 
   // ---- Helpers --------------------------------------------------------------
@@ -90,7 +93,13 @@
       const b = v.buffered, t = v.currentTime;
       // use the range containing the playhead, not just the last range
       for (let i = b.length - 1; i >= 0; i--) {
-        if (b.start(i) <= t + 0.5 && b.end(i) >= t) return Math.max(0, b.end(i) - t);
+        if (b.start(i) <= t + 0.5 && b.end(i) >= t) {
+          // segmented streams leave tiny holes between ranges that players
+          // step over; counting only the first range under-reports the buffer
+          let end = b.end(i);
+          for (let j = i + 1; j < b.length && b.start(j) - end <= 0.3; j++) end = b.end(j);
+          return Math.max(0, end - t);
+        }
       }
     } catch (e) {}
     return 0;
@@ -104,6 +113,14 @@
     if (/\b4k\b|uhd/i.test(s)) return 2160;
     if (/\b2k\b|qhd/i.test(s)) return 1440;
     return 0;
+  }
+
+  // Live streams have nothing ahead to buffer. Some players (hls.js) give a
+  // live stream a finite, growing duration, so the player is asked as well.
+  function isLive(v) {
+    if (!v) return false;
+    if (v.duration === Infinity) return true;
+    try { return !!(S.ad && S.ad.live && S.ad.live()); } catch (e) { return false; }
   }
 
   // ---- Main-video autodetection ------------------------------------------------
@@ -178,6 +195,7 @@
   //     levels() -> [{height, bitrate, label}],
   //     set(i, gentle),             force level i; gentle = keep what is already buffered
   //     bw()?,                      player's throughput estimate, bits/s
+  //     live()?,                    true when the stream is live
   //     label() -> string|'',       current quality for the HUD
   //     play()?,                    preferred resume path
   //     on(cb)? }                   call cb when the level list changes
@@ -205,6 +223,7 @@
         return cur >= 0 && lv[cur] ? String(lv[cur].label || lv[cur].name || '') : '';
       },
       play: () => p.play(),
+      live: () => { const d = p.getDuration(); return d === Infinity || d < 0; },
       on: (cb) => p.on('levels', cb),
     };
   }
@@ -244,6 +263,7 @@
         else if (l.reps) l.reps.forEach((r, j) => { r.enabled(j === i); });
       },
       label: () => '',
+      live: () => !!(p.liveTracker && p.liveTracker.isLive && p.liveTracker.isLive()),
       on: (cb) => {
         const ql = typeof p.qualityLevels === 'function' && p.qualityLevels();
         if (ql && ql.on) ql.on('addqualitylevel', cb);
@@ -277,6 +297,7 @@
         const t = (p.getVariantTracks() || []).find((x) => x.active);
         return t && t.height ? t.height + 'p' : '';
       },
+      live: () => !!(p.isLive && p.isLive()),
     };
   }
 
@@ -345,6 +366,10 @@
         else h.nextLevel = i;          // replaces the buffer ahead (startup: swap out the low-res start)
       },
       bw: () => h.bandwidthEstimate || 0,
+      live: () => {
+        const l = h.levels[h.currentLevel >= 0 ? h.currentLevel : h.loadLevel];
+        return !!(l && l.details && l.details.live);
+      },
       label: () => {
         const l = h.levels[h.currentLevel];
         return l && l.height ? l.height + 'p' : '';
@@ -451,9 +476,13 @@
       const idx = pickLevel(lv);
       if (idx < 0) return;
       if (ad.forced === idx && ad.count === lv.length) return; // already applied to this list
-      if (idx === ad.lastIdx) { if (++ad.repeat >= 5) return; } // never fight the player
+      // Never fight the player: give up after 5 re-applies of the same level.
+      // The count is forgotten after a quiet minute (and on a new source), so a
+      // long session of many videos in one player keeps being served.
+      const now = performance.now();
+      if (idx === ad.lastIdx && now - ad.setAt < 60000) { if (++ad.repeat >= 5) return; }
       else { ad.lastIdx = idx; ad.repeat = 0; }
-      ad.setAt = performance.now();
+      ad.setAt = now;
       ad.forced = idx; ad.count = lv.length;                   // mark first: set() may reload the source
       ad.set(idx, !!gentle);
     } catch (e) {}
@@ -495,12 +524,15 @@
 
     // Draining: buffer nearly empty and filling slower than real time. Measured
     // from the buffered end itself, so it also sees a download that went silent.
-    S.endHist.push(buf + v.currentTime);
+    // Timed against the real clock: a throttled or janky tick is not 1s long.
+    S.endHist.push({ t: now, e: buf + v.currentTime });
     if (S.endHist.length > 4) S.endHist.shift();
-    const fill = S.endHist.length === 4 ? (S.endHist[3] - S.endHist[0]) / (3 * CFG.tickMs / 1000) : 1;
+    const span = S.endHist.length === 4 ? (now - S.endHist[0].t) / 1000 : 0;
+    const fill = span > 0 ? (S.endHist[3].e - S.endHist[0].e) / span : 1;
     // (the tail of a fully buffered video also looks like this: nothing left to load)
     const atEnd = isFinite(v.duration) && buf + v.currentTime >= v.duration - 1;
-    if (settled && !atEnd && buf < CFG.drainBufferSec && fill < 0.9) {
+    // (and live streams always sit on a short buffer that fills in bursts)
+    if (settled && !atEnd && !isLive(v) && buf < CFG.drainBufferSec && fill < 0.9) {
       if (++S.drainTicks >= 3) { S.lastTrouble = now; stepDown('net'); }
     } else {
       S.drainTicks = 0;
@@ -562,7 +594,7 @@
   // ---- Ticker (runs only while playing or holding) ---------------------------------
   function needTicker() {
     const v = S.video;
-    return !!v && !v.ended && (!v.paused || S.held);
+    return !!v && !v.ended && (!v.paused || S.held || S.resumeAt > 0);
   }
 
   function startTicker() {
@@ -581,6 +613,7 @@
     } else if (S.ad.forced < 0 && S.applyTries < 30) {
       S.applyTries++; applyQuality(); // adapters without a levels event
     }
+    if (S.resumeAt) checkResume(v);
     if (S.held) gateCheck();
     else adaptTick(v);
     if (!document.hidden) updateHud(v);
@@ -599,6 +632,7 @@
     S.stalls = []; S.drainTicks = 0; S.endHist = []; S.fq = null;
     S.upWait = CFG.stepUpWaitMs; S.maxShown = 0; S.bwDeferAt = 0;
     S.badWins = 0; S.lastVh = 0; S.cpuWait = CFG.cpuRetryMs;
+    S.resumeAt = 0; S.noGate = false;
     S.userWantsPlay = !v.paused && !v.ended;
     // found mid-playback (extension loaded late, or took over from another
     // video): don't yank it. A video adopted on its own first 'play' still gates.
@@ -612,7 +646,7 @@
   function unbindVideo() {
     stopTicker();
     S.video = null; S.ad = null;
-    S.held = false; S.hasGated = false; S.userWantsPlay = false;
+    S.held = false; S.hasGated = false; S.userWantsPlay = false; S.resumeAt = 0;
     if (hud) { hud.remove(); hud = null; S.lastHud = ''; }
   }
 
@@ -639,13 +673,13 @@
         break;
       case 'pause':
         if (!S.held) {
-          S.userWantsPlay = false; S.hasGated = false;
+          S.userWantsPlay = false; S.hasGated = false; S.resumeAt = 0;
           stopTicker();
           if (!document.hidden) updateHud(v);
         }
         break;
       case 'ended':
-        S.userWantsPlay = false; S.held = false; S.hasGated = false;
+        S.userWantsPlay = false; S.held = false; S.hasGated = false; S.resumeAt = 0;
         stopTicker();
         break;
       case 'playing':
@@ -670,7 +704,7 @@
       case 'loadstart':
         S.dlSample = null; S.dlRate = 0; S.dlSamples = 0;
         // new source, new level list -- unless the reload is our own quality switch
-        if (S.ad && performance.now() - S.ad.setAt > 5000) { S.ad.forced = -1; S.applyTries = 0; }
+        if (S.ad && performance.now() - S.ad.setAt > 5000) { S.ad.forced = -1; S.ad.repeat = 0; S.applyTries = 0; }
         break;
     }
   }
@@ -720,13 +754,13 @@
   // ---- Pre-buffer gate -------------------------------------------------------------
   function maybeGate() {
     const v = S.video;
-    if (!v || v.ended || S.held || !S.userWantsPlay) return;
+    if (!v || v.ended || S.held || S.noGate || !S.userWantsPlay) return;
     // Never pause before the first frames exist: a player paused at readyState 0
     // may not start loading at all. 'playing' re-runs this check once data is in.
     if (v.readyState < 2) return;
     // live streams (Infinity) have nothing ahead to buffer; short clips, reels
     // and pre-roll ads are not worth interrupting
-    if (!isFinite(v.duration) || v.duration < CFG.minDurationSec) return;
+    if (!isFinite(v.duration) || v.duration < CFG.minDurationSec || isLive(v)) return;
     const now = performance.now();
     if (now - S.lastRelease < CFG.regateCooldownMs) return; // no pause/play churn
     const buf = bufferAhead(v);
@@ -743,10 +777,11 @@
   function gateCheck() {
     const v = S.video;
     if (!v || !S.held) return;
-    if (v.duration === Infinity) { release(true); return; } // turned out to be live
+    if (isLive(v)) { release(true); return; } // turned out to be live
     const now = performance.now();
     const buf = bufferAhead(v);
-    if (buf > S.lastBuf + 0.25) { S.lastBuf = buf; S.lastGrow = now; }
+    // (a drop = the user seeked during the hold: start watching growth afresh)
+    if (buf > S.lastBuf + 0.25 || buf < S.lastBuf - 1) { S.lastBuf = buf; S.lastGrow = now; }
     const waited = (now - S.gateSince) > CFG.maxStartupWaitMs;
     // the player's own buffer cap is often below our target; once it stops
     // growing there is nothing more to wait for
@@ -758,7 +793,25 @@
     S.held = false;
     S.hasGated = true;        // only later holds use the shallow target
     S.lastRelease = performance.now();
-    if (doResume && CFG.resumeAfterBuffer) resume();
+    if (doResume && CFG.resumeAfterBuffer) {
+      S.resumeAt = S.lastRelease; // the ticker confirms playback really restarted
+      resume();
+    }
+  }
+
+  // A hold must never leave the video stuck paused. If it is still paused
+  // shortly after the resume (the player API did nothing, or the browser's
+  // autoplay policy refused play()), try the raw element once and stop
+  // holding this video: a pause we cannot undo is worse than a stutter.
+  function checkResume(v) {
+    if (!v.paused || !S.userWantsPlay || S.held) { S.resumeAt = 0; return; }
+    if (performance.now() - S.resumeAt < 1500) return;
+    S.resumeAt = 0;
+    S.noGate = true;
+    try {
+      const r = v.play();
+      if (r && r.catch) r.catch(() => {});
+    } catch (e) {}
   }
 
   function resume() {
@@ -769,7 +822,8 @@
     } catch (e) {}
     try {
       const r = v && v.play();
-      if (r && r.catch) r.catch(() => {});
+      // refused by autoplay policy: we cannot resume here, so never hold again
+      if (r && r.catch) r.catch((err) => { if (err && err.name === 'NotAllowedError') S.noGate = true; });
     } catch (e) {}
   }
 
@@ -788,13 +842,18 @@
     if (!hud) {
       hud = document.createElement('div');
       hud.id = 'universal-stream-booster-hud';
+      const pos = String(CFG.hudPosition).split('-'); // e.g. ['top', 'left']
       hud.style.cssText = [
-        'position:fixed', 'right:12px', 'bottom:12px', 'z-index:2147483647',
+        'position:fixed', (pos[0] === 'bottom' ? 'bottom' : 'top') + ':12px',
+        (pos[1] === 'right' ? 'right' : 'left') + ':12px', 'z-index:2147483647',
         'background:rgba(10,10,14,.85)', 'color:#e8e8ee',
         'font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace',
         'padding:6px 10px', 'border-radius:8px', 'pointer-events:none',
         'border:1px solid rgba(255,255,255,.15)', 'min-width:150px',
         'white-space:pre', 'contain:layout paint style',
+        // own compositor layer: a text change repaints this tiny badge only,
+        // never the video underneath (matters on weak / integrated GPUs)
+        'will-change:transform', 'transform:translateZ(0)',
       ].join(';');
       hud.appendChild(document.createTextNode(''));
     }
@@ -814,12 +873,15 @@
 
   function updateHud(v) {
     if (!CFG.showHud || !v) return;
-    const buf = Math.round(bufferAhead(v) * 2) / 2; // 0.5s granularity
+    // the <video> or its iframe is fullscreen: the HUD is not painted, skip the DOM work
+    const fs = document.fullscreenElement;
+    if (fs && (fs === v || fs.tagName === 'VIDEO' || fs.tagName === 'IFRAME')) return;
+    const buf = Math.round(bufferAhead(v)); // 1s granularity: fewer repaints
     const tgt = currentTarget();
     const bar = tgt > 0 ? Math.max(0, Math.min(10, Math.round((buf / tgt) * 10))) : 10;
     const out =
       'quality: ' + qualityLabel(v) +
-      '  |  buffer: ' + buf.toFixed(1) + 's ' + '|'.repeat(bar) +
+      '  |  buffer: ' + buf + 's ' + '|'.repeat(bar) +
       (S.held ? '\nrebuffering…' : '');
     const el = ensureHud();
     if (out !== S.lastHud) { // touch the DOM only when something changed
