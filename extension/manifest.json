@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Universal Stream Booster",
-  "version": "3.3",
+  "version": "3.4",
   "description": "Autodetects the main video on any site, picks the best quality your screen, connection and PC can sustain, rebuffers cleanly on stalls, and shows a small stats HUD.",
   "icons": {
     "16": "icons/icon16.png",

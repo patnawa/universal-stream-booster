@@ -33,6 +33,19 @@ Quality selection needs a player API. Adapters exist for:
 On any other site the stall rebuffering and HUD still work, and the HUD shows
 the real decoded resolution.
 
+### Social feeds (X, Facebook, Instagram, TikTok, Reddit)
+
+These sites use private players, so quality is left to the site; the booster
+adds the HUD and, for videos of a minute or longer, the stall rebuffering.
+Feed behaviour is handled explicitly:
+
+- the badge sits on the video it describes and follows it while scrolling;
+  it is hidden once that video leaves the screen
+- muted autoplay loops are ignored until you unmute one
+- a rebuffer hold is dropped when the site pauses the video (scrolled away)
+  or recycles the element for the next clip, so nothing resumes off-screen
+- short clips and reels are never paused to rebuffer
+
 ## Install
 
 **Extension (Brave / Chrome / Edge)**
@@ -62,7 +75,9 @@ extension.
 | `resumeBufferSec` | `15` | Buffer to refill before resuming after a stall. |
 | `minDurationSec` | `60` | Never hold videos shorter than this. |
 | `showHud` | `true` | Show the stats badge. |
-| `hudPosition` | `top-left` | Corner for the badge: `top-left`, `top-right`, `bottom-left`, `bottom-right`. |
+| `hudAutoHide` | `true` | Fade the badge in when the mouse moves and out when it rests. `false` = always visible. |
+| `hudHideMs` | `2500` | How long after the last mouse movement the badge fades out. |
+| `hudPosition` | `top-left` | Corner of the video the badge sits in: `top-left`, `top-right`, `bottom-left`, `bottom-right`. |
 
 ## Keeping the two copies in sync
 

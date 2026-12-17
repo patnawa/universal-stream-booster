@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   if (window.__universalStreamBooster) return; // never double-install in one frame
-  window.__universalStreamBooster = 6;
+  window.__universalStreamBooster = 8;
 
   // ---- Tunables -----------------------------------------------------------
   const CFG = {
@@ -28,7 +28,9 @@
     adaptive: true,           // scale the gate with measured bandwidth
     resumeAfterBuffer: true,  // auto-resume once the buffer target is reached
     showHud: true,            // floating stats badge (quality + buffer)
-    hudPosition: 'top-left',  // top-left | top-right | bottom-left | bottom-right
+    hudAutoHide: true,        // badge fades in when the mouse moves, out when it rests
+    hudHideMs: 2500,          // ...this long after the last movement
+    hudPosition: 'top-left',  // corner OF THE VIDEO: top-left | top-right | bottom-left | bottom-right
                               // (the bottom corners sit on top of most players' controls)
     tickMs: 1000,             // HUD/gate tick, only runs while playing or holding
     maxPlayerBindTries: 20,   // stop looking for a player API after this many ticks
@@ -75,6 +77,7 @@
     upWait: 0, drainTicks: 0, endHist: [], fq: null, maxShown: 0, upBitrate: 0, bwDeferAt: 0,
     badWins: 0, lastVh: 0, vhChangedAt: -1e9, cpuWait: 0, lastCpuUp: -1e9,
     resumeAt: 0, noGate: false,     // resume watchdog / holds disabled for this video
+    hudVisible: false, hudUntil: 0, hudTimer: null, hudOff: false, hudXf: '',
   };
 
   // ---- Helpers --------------------------------------------------------------
@@ -630,7 +633,8 @@
     if (S.userWantsPlay && v.currentTime > 1) S.lastRelease = performance.now();
     noteShownSize();
     bindAdapter();
-    updateHud(v);
+    watchPointer(true);
+    pokeHud(); // show the badge once when a video is picked up
     startTicker();
   }
 
@@ -638,14 +642,18 @@
     stopTicker();
     S.video = null; S.ad = null;
     S.held = false; S.hasGated = false; S.userWantsPlay = false; S.resumeAt = 0;
-    if (hud) { hud.remove(); hud = null; S.lastHud = ''; }
+    watchPointer(false);
+    if (S.hudTimer !== null) { clearTimeout(S.hudTimer); S.hudTimer = null; }
+    S.hudVisible = false;
+    if (hud) { hud.remove(); hud = null; S.lastHud = ''; S.hudXf = ''; }
   }
 
   // ---- Event wiring (capture on document; media events do not bubble) ------------------
   // userWantsPlay tracks intent: true when the user (or the site) asks to
   // play, false only when the user explicitly pauses. The gate pauses on
   // shallow buffer without clearing that intent.
-  const ADOPT_ON = { loadstart: 1, loadedmetadata: 1, play: 1, playing: 1 };
+  // (volumechange: feeds autoplay muted loops, which only count once unmuted)
+  const ADOPT_ON = { loadstart: 1, loadedmetadata: 1, play: 1, playing: 1, volumechange: 1 };
 
   function onMedia(e) {
     const v = e.target;
@@ -661,6 +669,7 @@
         if (S.held) release(false); // user/site pressed play during a hold: let it through
         else if (CFG.startupHold) maybeGate();
         startTicker();
+        pokeHud(); // show the badge briefly whenever playback starts
         break;
       case 'pause':
         if (!S.held) {
@@ -693,6 +702,9 @@
         if (S.held) gateCheck();
         break;
       case 'loadstart':
+        // Feeds recycle one <video> for the next clip. A hold belongs to the old
+        // source: drop it and let the site start the new one itself.
+        if (S.held && !(S.ad && performance.now() - S.ad.setAt <= 5000)) { release(false); updateHud(v); }
         S.dlSample = null; S.dlRate = 0; S.dlSamples = 0;
         // new source, new level list -- unless the reload is our own quality switch
         if (S.ad && performance.now() - S.ad.setAt > 5000) { S.ad.forced = -1; S.ad.repeat = 0; S.applyTries = 0; }
@@ -700,7 +712,7 @@
     }
   }
 
-  const MEDIA_EVENTS = ['loadstart', 'loadedmetadata', 'play', 'playing', 'pause', 'ended', 'waiting', 'seeked', 'progress'];
+  const MEDIA_EVENTS = ['loadstart', 'loadedmetadata', 'play', 'playing', 'pause', 'ended', 'waiting', 'seeked', 'progress', 'volumechange'];
   MEDIA_EVENTS.forEach((t) => {
     document.addEventListener(t, onMedia, { capture: true, passive: true });
   });
@@ -732,6 +744,25 @@
     };
   } catch (e) {}
 
+  // During a hold the video is already paused, so when the site pauses it for
+  // real (a feed pauses whatever scrolls out of view) no 'pause' event fires
+  // and the hold would later resume a video nobody is watching. The call
+  // itself is the signal: treat it as an explicit pause and give up the hold.
+  let selfPause = false;
+  try {
+    const origPause = HTMLMediaElement.prototype.pause;
+    HTMLMediaElement.prototype.pause = function () {
+      try {
+        if (this === S.video && S.held && !selfPause) {
+          S.userWantsPlay = false;
+          release(false);
+          updateHud(this);
+        }
+      } catch (e) {}
+      return origPause.apply(this, arguments);
+    };
+  } catch (e) {}
+
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && S.video) { updateHud(S.video); startTicker(); }
   });
@@ -759,7 +790,8 @@
     S.held = true;            // set BEFORE pause() so the pause handler keeps intent
     S.gateSince = now;
     S.lastBuf = buf; S.lastGrow = now;
-    v.pause();
+    selfPause = true;
+    try { v.pause(); } finally { selfPause = false; }
     startTicker();
     updateHud(v);
   }
@@ -833,10 +865,8 @@
     if (!hud) {
       hud = document.createElement('div');
       hud.id = 'universal-stream-booster-hud';
-      const pos = String(CFG.hudPosition).split('-'); // e.g. ['top', 'left']
       hud.style.cssText = [
-        'position:fixed', (pos[0] === 'bottom' ? 'bottom' : 'top') + ':12px',
-        (pos[1] === 'right' ? 'right' : 'left') + ':12px', 'z-index:2147483647',
+        'position:fixed', 'top:0', 'left:0', 'z-index:2147483647', // moved by placeHud()
         'background:rgba(10,10,14,.85)', 'color:#e8e8ee',
         'font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace',
         'padding:6px 10px', 'border-radius:8px', 'pointer-events:none',
@@ -844,12 +874,93 @@
         'white-space:pre', 'contain:layout paint style',
         // own compositor layer: a text change repaints this tiny badge only,
         // never the video underneath (matters on weak / integrated GPUs)
-        'will-change:transform', 'transform:translateZ(0)',
+        'will-change:transform,opacity', 'transform:translate3d(0,0,0)',
+        'opacity:0', 'transition:opacity .35s ease',
       ].join(';');
       hud.appendChild(document.createTextNode(''));
     }
     parent.appendChild(hud);
     return hud;
+  }
+
+  // Auto-hide, like player controls: the badge fades in while the mouse is
+  // moving and out once it rests. It stays up for the whole of a rebuffer.
+  // The pointer listeners exist only while a video is adopted, and a move
+  // costs one timestamp: the single timer re-arms itself instead of being
+  // reset on every event.
+  // Never shown for a video that has scrolled out of view (feeds), except
+  // while rebuffering.
+  function hudShown() {
+    return S.held || (!S.hudOff && (!CFG.hudAutoHide || S.hudVisible));
+  }
+
+  // The badge sits in a corner of the video itself, so on a feed full of
+  // videos it is clear which one it describes. Moved with a transform only
+  // (compositor work, no layout), kept inside the viewport.
+  function placeHud(r) {
+    const pos = String(CFG.hudPosition).split('-'); // e.g. ['top', 'left']
+    const w = hud.offsetWidth, h = hud.offsetHeight, m = 12;
+    let x = pos[1] === 'right' ? r.right - w - m : r.left + m;
+    let y = pos[0] === 'bottom' ? r.bottom - h - m : r.top + m;
+    x = Math.max(4, Math.min(x, window.innerWidth - w - 4));
+    y = Math.max(4, Math.min(y, window.innerHeight - h - 4));
+    const t = 'translate3d(' + Math.round(x) + 'px,' + Math.round(y) + 'px,0)';
+    if (t !== S.hudXf) { S.hudXf = t; hud.style.transform = t; }
+  }
+
+  // Follow the video while the page scrolls: one update per frame, and only
+  // while the badge is actually up.
+  let scrollRaf = 0;
+  function onScroll() {
+    if (scrollRaf || !hud || !S.video) return;
+    if (CFG.hudAutoHide && !S.hudVisible && !S.held) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = 0;
+      if (S.video) updateHud(S.video);
+    });
+  }
+
+  function applyHudVis() {
+    if (!hud) return;
+    const o = hudShown() ? '1' : '0';
+    if (hud.style.opacity !== o) hud.style.opacity = o;
+  }
+
+  function pokeHud() {
+    const v = S.video;
+    if (!v || !CFG.showHud) return;
+    if (!v.isConnected) { unbindVideo(); return; } // the page removed it (single-page navigation)
+    if (!CFG.hudAutoHide) { updateHud(v); return; }
+    S.hudUntil = performance.now() + CFG.hudHideMs;
+    if (!S.hudVisible) {
+      S.hudVisible = true;
+      const fresh = !hud;
+      updateHud(v);
+      // a just-created badge must be painted transparent once, or it pops in without the fade
+      if (fresh && hud) { hud.style.opacity = '0'; void hud.offsetWidth; applyHudVis(); }
+    }
+    if (S.hudTimer === null) S.hudTimer = setTimeout(hudIdle, CFG.hudHideMs);
+  }
+
+  function hudIdle() {
+    S.hudTimer = null;
+    const left = S.hudUntil - performance.now();
+    if (left > 50) { S.hudTimer = setTimeout(hudIdle, left); return; }
+    S.hudVisible = false;
+    applyHudVis();
+  }
+
+  const POINTER_EVENTS = ['mousemove', 'mousedown', 'touchstart'];
+  let pointerWatched = false;
+  function watchPointer(on) {
+    if (on === pointerWatched || !CFG.showHud) return;
+    pointerWatched = on;
+    if (on) document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+    else document.removeEventListener('scroll', onScroll, { capture: true });
+    if (CFG.hudAutoHide) POINTER_EVENTS.forEach((t) => {
+      if (on) document.addEventListener(t, pokeHud, { capture: true, passive: true });
+      else document.removeEventListener(t, pokeHud, { capture: true });
+    });
   }
 
   function qualityLabel(v) {
@@ -867,6 +978,11 @@
     // the <video> or its iframe is fullscreen: the HUD is not painted, skip the DOM work
     const fs = document.fullscreenElement;
     if (fs && (fs === v || fs.tagName === 'VIDEO' || fs.tagName === 'IFRAME')) return;
+    if (CFG.hudAutoHide && !S.hudVisible && !S.held) { applyHudVis(); return; } // faded out: no work at all
+    const r = v.getBoundingClientRect();
+    S.hudOff = !(r.width > 0 && r.bottom > 0 && r.top < window.innerHeight &&
+      r.right > 0 && r.left < window.innerWidth);
+    if (!hudShown()) { applyHudVis(); return; }
     const buf = Math.round(bufferAhead(v)); // 1s granularity: fewer repaints
     const tgt = currentTarget();
     const bar = tgt > 0 ? Math.max(0, Math.min(10, Math.round((buf / tgt) * 10))) : 10;
@@ -881,6 +997,8 @@
       // children, so page/ad-blocker childList observers are not woken up
       el.firstChild.data = out;
     }
+    placeHud(r);
+    applyHudVis();
   }
 
   // ---- Boot ---------------------------------------------------------------------------
