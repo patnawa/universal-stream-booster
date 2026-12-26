@@ -72,7 +72,9 @@ extension.
 | `capToScreen` | `true` | Never force more pixels than the screen can show. |
 | `adaptQuality` | `true` | Step down on stalls / dropped frames, back up when healthy. |
 | `startupHold` | `false` | Also pause at startup to fill a deep buffer first. |
-| `resumeBufferSec` | `15` | Buffer to refill before resuming after a stall. |
+| `resumeBufferSec` | `15` | Most buffer to refill before resuming after a stall. |
+| `fastResumeSec` | `5` | Resume this early instead when the buffer refills faster than it plays. |
+| `playerBufferSec` | `60` | Raise the player's own forward buffer goal to this (hls.js, Shaka, Video.js). `0` = leave it alone. |
 | `minDurationSec` | `60` | Never hold videos shorter than this. |
 | `showHud` | `true` | Show the stats badge. |
 | `hudAutoHide` | `true` | Fade the badge in when the mouse moves and out when it rests. `false` = always visible. |

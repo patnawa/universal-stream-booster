@@ -1,7 +1,7 @@
 (function () {
   'use strict';
   if (window.__universalStreamBooster) return; // never double-install in one frame
-  window.__universalStreamBooster = 8;
+  window.__universalStreamBooster = 9;
 
   // ---- Tunables -----------------------------------------------------------
   const CFG = {
@@ -21,11 +21,13 @@
     startupHold: false,       // true = also pause at startup to fill the deep buffer
     targetBufferSec: 45,      // startup hold target (only with startupHold)
     resumeBufferSec: 15,      // rebuffer target after a stall
+    fastResumeSec: 5,         // ...but resume this early when the buffer refills faster than it plays
+    playerBufferSec: 60,      // ask the player to buffer this far ahead (hls.js, Shaka, Video.js); 0 = leave it
     maxStartupWaitMs: 12000,  // never hold playback longer than this
     minBufferFloorSec: 3,     // stall-release needs at least this much buffered
     stallReleaseMs: 2500,     // buffer stopped growing this long => player is full, resume
     regateCooldownMs: 8000,   // after a release, do not gate again for this long
-    adaptive: true,           // scale the gate with measured bandwidth
+    adaptive: true,           // shorten a hold according to the measured refill rate
     resumeAfterBuffer: true,  // auto-resume once the buffer target is reached
     showHud: true,            // floating stats badge (quality + buffer)
     hudAutoHide: true,        // badge fades in when the mouse moves, out when it rests
@@ -68,16 +70,17 @@
     userWantsPlay: false, held: false, hasGated: false,
     gateSince: 0, lastRelease: -1e9, lastBuf: 0, lastGrow: 0,
     ticker: null,
-    dlRate: 0, dlSample: null, dlSamples: 0,
+    fill: null, deepened: false,    // refill measurement of the current hold / player buffer raised
     lastHud: '',
     // adaptive quality
     netDrop: 0, decodeDrop: 0,      // steps below the top level, by cause
-    ladder: 1, pos: 0,              // usable distinct heights / current rung
+    rungs: [], pos: 0,              // usable levels [{h, bitrate}], low to high / current rung
     stalls: [], lastTrouble: -1e9, lastStep: -1e9, lastStepUp: -1e9, lastSeek: -1e9,
     upWait: 0, drainTicks: 0, endHist: [], fq: null, maxShown: 0, upBitrate: 0, bwDeferAt: 0,
     badWins: 0, lastVh: 0, vhChangedAt: -1e9, cpuWait: 0, lastCpuUp: -1e9,
     resumeAt: 0, noGate: false,     // resume watchdog / holds disabled for this video
     hudVisible: false, hudUntil: 0, hudTimer: null, hudOff: false, hudXf: '',
+    hudW: 0, hudH: 0,
   };
 
   // ---- Helpers --------------------------------------------------------------
@@ -148,36 +151,26 @@
     return score(v) > score(cur) * CFG.switchFactor;
   }
 
-  // ---- Bandwidth sampling -----------------------------------------------------
-  function sampleBandwidth(v) {
-    const end = bufferAhead(v) + v.currentTime; // absolute buffered end
-    const now = performance.now();
-    if (S.dlSample) {
-      const dt = (now - S.dlSample.t) / 1000;
-      if (dt > 0.25) {
-        S.dlRate = Math.max(0, (end - S.dlSample.end) / dt); // buffered-seconds per second
-        S.dlSamples++;
-        S.dlSample = { t: now, end: end };
-      }
-    } else {
-      S.dlSample = { t: now, end: end };
-    }
-  }
-
-  // Effective gate target: with adaptive on, trust ~10s of measured download
-  // plus current buffer, never exceeding the ceiling. On unknown bandwidth,
-  // fall back to the ceiling so slow links get a deep hold.
-  function gateTarget() {
-    if (!CFG.adaptive || S.dlSamples < 2) return CFG.targetBufferSec;
-    const est = Math.min(CFG.targetBufferSec, S.dlRate * 10 + bufferAhead(S.video));
-    return Math.max(CFG.minBufferFloorSec, est);
+  // ---- Hold target ------------------------------------------------------------
+  // How much buffer playback needs before it can safely resume. The video is
+  // paused during a hold, so buffer growth is the pure download rate in
+  // video-seconds per second. Refilling clearly faster than real time: a small
+  // cushion is enough. Slower: enough to cover the shortfall for a minute.
+  function gateTarget(max) {
+    const f = S.fill;
+    // two growth steps, so one segment that was already in flight is not a "rate"
+    if (!CFG.adaptive || !S.held || !f || f.steps < 2) return max;
+    const dt = (performance.now() - f.t) / 1000;
+    if (dt < 1) return max;
+    const rate = (S.lastBuf - f.buf) / dt / 1.3;           // 30% safety margin
+    return Math.min(max, CFG.fastResumeSec + Math.max(0, 1 - rate) * 60);
   }
 
   // Effective target for the current phase (shared by gate + HUD), capped to
   // what is left of the video so the end of a film never waits for the timeout.
   function currentTarget() {
     const deep = CFG.startupHold && !S.hasGated; // only a startup hold aims for the deep target
-    let tgt = Math.min(gateTarget(), deep ? CFG.targetBufferSec : CFG.resumeBufferSec);
+    let tgt = gateTarget(deep ? CFG.targetBufferSec : CFG.resumeBufferSec);
     const v = S.video;
     if (v && isFinite(v.duration)) tgt = Math.min(tgt, Math.max(0, v.duration - v.currentTime - 0.5));
     return tgt;
@@ -190,6 +183,7 @@
   //     set(i, gentle),             force level i; gentle = keep what is already buffered
   //     bw()?,                      player's throughput estimate, bits/s
   //     live()?,                    true when the stream is live
+  //     deepen(sec)?,               raise the player's forward buffer goal to sec
   //     label() -> string|'',       current quality for the HUD
   //     play()?,                    preferred resume path
   //     on(cb)? }                   call cb when the level list changes
@@ -226,6 +220,10 @@
     const el = v.closest && v.closest('.video-js');
     const p = (el && el.player) || v.player;
     if (!p || typeof p.tech !== 'function') return null;
+    const vhsOf = () => {
+      const tech = p.tech({ IWillNotUseThisInPlugins: true });
+      return tech && (tech.vhs || tech.hls);
+    };
     const list = () => {
       try {
         const ql = typeof p.qualityLevels === 'function' && p.qualityLevels();
@@ -236,8 +234,7 @@
         }
       } catch (e) {}
       try {
-        const tech = p.tech({ IWillNotUseThisInPlugins: true });
-        const vhs = tech && (tech.vhs || tech.hls);
+        const vhs = vhsOf();
         const reps = vhs && vhs.representations && vhs.representations();
         if (reps && reps.length) return { reps: reps };
       } catch (e) {}
@@ -257,6 +254,11 @@
         else if (l.reps) l.reps.forEach((r, j) => { r.enabled(j === i); });
       },
       label: () => '',
+      bw: () => { const vhs = vhsOf(); return (vhs && vhs.bandwidth) || 0; },
+      deepen: (sec) => {
+        const V = window.videojs && window.videojs.Vhs; // page-wide setting, read on every fetch
+        if (V && V.GOAL_BUFFER_LENGTH < sec) V.GOAL_BUFFER_LENGTH = sec;
+      },
       live: () => !!(p.liveTracker && p.liveTracker.isLive && p.liveTracker.isLive()),
       on: (cb) => {
         const ql = typeof p.qualityLevels === 'function' && p.qualityLevels();
@@ -290,6 +292,11 @@
       label: () => {
         const t = (p.getVariantTracks() || []).find((x) => x.active);
         return t && t.height ? t.height + 'p' : '';
+      },
+      bw: () => (p.getStats && p.getStats().estimatedBandwidth) || 0,
+      deepen: (sec) => {
+        const c = p.getConfiguration && p.getConfiguration();
+        if (c && c.streaming.bufferingGoal < sec) p.configure({ streaming: { bufferingGoal: sec } });
       },
       live: () => !!(p.isLive && p.isLive()),
     };
@@ -360,6 +367,8 @@
         else h.nextLevel = i;          // replaces the buffer ahead (startup: swap out the low-res start)
       },
       bw: () => h.bandwidthEstimate || 0,
+      // maxMaxBufferLength is left alone: hls.js lowers it when memory runs out
+      deepen: (sec) => { if (h.config && h.config.maxBufferLength < sec) h.config.maxBufferLength = sec; },
       live: () => {
         const l = h.levels[h.currentLevel >= 0 ? h.currentLevel : h.loadLevel];
         return !!(l && l.details && l.details.live);
@@ -394,7 +403,7 @@
       try { ad = ADAPTERS[i](v); } catch (e) {}
       if (!ad) continue;
       ad.forced = -1; ad.count = 0; ad.lastIdx = -1; ad.repeat = 0; ad.setAt = -1e9;
-      S.ad = ad; S.applyTries = 0;
+      S.ad = ad; S.applyTries = 0; S.deepened = false;
       if (ad.on && !hookedPlayers.has(ad.key)) {
         hookedPlayers.add(ad.key);
         const key = ad.key;
@@ -449,16 +458,14 @@
     }
     const drop = CFG.adaptQuality ? S.netDrop + S.decodeDrop : 0;
     const pos = Math.max(0, hs.length - 1 - drop);
-    S.ladder = hs.length; S.pos = pos;
-    const want = hs[pos], up = hs[pos + 1];
-    let best = -1, bb = -1;
-    S.upBitrate = 0;
-    for (let i = 0; i < levels.length; i++) {
-      const b = levels[i].bitrate || 0;
-      if (levels[i].height === want && b > bb) { best = i; bb = b; }
-      if (up && levels[i].height === up && b > S.upBitrate) S.upBitrate = b;
+    const rungs = hs.map((h) => ({ h: h, idx: -1, bitrate: -1 }));
+    for (let i = 0; i < levels.length; i++) {            // best encode of each height
+      const g = rungs[hs.indexOf(levels[i].height)], b = levels[i].bitrate || 0;
+      if (g && b > g.bitrate) { g.idx = i; g.bitrate = b; }
     }
-    return best;
+    S.rungs = rungs; S.pos = pos;
+    S.upBitrate = rungs[pos + 1] ? rungs[pos + 1].bitrate : 0;
+    return rungs[pos].idx;
   }
 
   function applyQuality(gentle) {
@@ -483,11 +490,20 @@
   }
 
   // ---- Adaptive quality -----------------------------------------------------------------
+  function playerBw() {
+    try { return (S.ad && S.ad.bw && S.ad.bw()) || 0; } catch (e) { return 0; }
+  }
+
   function stepDown(kind) {
     if (!S.ad || !CFG.adaptQuality || S.pos <= 0) return false;
     const now = performance.now();
     if (kind === 'net') {
-      S.netDrop++;
+      // Where throughput is known, go straight to a level it can carry instead
+      // of stalling again on every rung in between.
+      const bw = playerBw();
+      let n = 1;
+      while (bw && n < S.pos && S.rungs[S.pos - n].bitrate > bw * 0.8) n++;
+      S.netDrop += n;
       // a step-up that did not survive: wait longer before the next attempt
       if (now - S.lastStepUp < 30000) S.upWait = Math.min(S.upWait * 2, CFG.stepUpMaxWaitMs);
     } else {
@@ -506,7 +522,10 @@
     S.lastTrouble = now;
     S.stalls = S.stalls.filter((t) => now - t < CFG.stallWindowMs);
     S.stalls.push(now);
-    if (S.stalls.length >= CFG.stallsToStepDown || now - S.lastStepUp < 30000) stepDown('net');
+    // one stall is proof enough when the player itself measures too little throughput
+    const bw = playerBw(), cur = S.rungs[S.pos];
+    const tooSlow = bw && cur && bw < cur.bitrate;
+    if (tooSlow || S.stalls.length >= CFG.stallsToStepDown || now - S.lastStepUp < 30000) stepDown('net');
   }
 
   function adaptTick(v) {
@@ -536,8 +555,7 @@
     if (S.netDrop > 0 && settled && buf >= 5 &&
         now - S.lastStep > S.upWait && now - S.lastTrouble > S.upWait) {
       // where the player reports throughput, do not probe a level it cannot carry
-      let bw = 0;
-      try { bw = S.ad.bw ? S.ad.bw() : 0; } catch (e) {}
+      const bw = playerBw();
       const tooSlow = bw && S.upBitrate && bw < S.upBitrate * 1.2;
       if (tooSlow && !S.bwDeferAt) S.bwDeferAt = now;
       // A player idling on a full buffer stops measuring, so its estimate goes
@@ -607,6 +625,7 @@
     } else if (S.ad.forced < 0 && S.applyTries < 30) {
       S.applyTries++; applyQuality(); // adapters without a levels event
     }
+    if (S.ad && !S.deepened && v.readyState >= 1) deepenBuffer(v);
     if (S.resumeAt) checkResume(v);
     if (S.held) gateCheck();
     else adaptTick(v);
@@ -614,15 +633,22 @@
     if (!needTicker()) stopTicker();
   }
 
+  // Player defaults are short (Shaka 10s, hls.js and Video.js 30s). A longer
+  // forward buffer rides out network dips that would otherwise be stalls.
+  function deepenBuffer(v) {
+    S.deepened = true; // once per source
+    if (!CFG.playerBufferSec || !S.ad.deepen || isLive(v)) return;
+    try { S.ad.deepen(CFG.playerBufferSec); } catch (e) {}
+  }
+
   // ---- Video binding ------------------------------------------------------------------
   function bindVideo(v) {
     stopTicker();
     S.video = v;
     S.ad = null; S.bindTries = 0; S.applyTries = 0;
-    S.dlRate = 0; S.dlSamples = 0;
-    S.dlSample = { t: performance.now(), end: bufferAhead(v) + v.currentTime };
+    S.fill = null; S.deepened = false;
     S.held = false; S.hasGated = false;
-    S.netDrop = 0; S.decodeDrop = 0; S.ladder = 1; S.pos = 0;
+    S.netDrop = 0; S.decodeDrop = 0; S.rungs = []; S.pos = 0;
     S.stalls = []; S.drainTicks = 0; S.endHist = []; S.fq = null;
     S.upWait = CFG.stepUpWaitMs; S.maxShown = 0; S.bwDeferAt = 0;
     S.badWins = 0; S.lastVh = 0; S.cpuWait = CFG.cpuRetryMs;
@@ -687,25 +713,26 @@
         break;
       case 'waiting': {
         const now = performance.now();
-        // a real stall: mid-playback, not a seek, not our own level switch
+        // a real stall: mid-playback, not a seek, not our own level switch, and
+        // actually out of data (with seconds buffered it is a decoder hiccup)
         const real = !v.seeking && v.currentTime > 1 && S.userWantsPlay &&
-          now - S.lastSeek > 3000 && now - S.lastStep > 5000;
+          now - S.lastSeek > 3000 && now - S.lastStep > 5000 &&
+          bufferAhead(v) < CFG.minBufferFloorSec;
         if (real) { noteStall(); maybeGate(); }
         else if (CFG.startupHold) maybeGate();
         break;
       }
       case 'seeked':
-        S.dlSample = null; S.endHist = []; S.lastSeek = performance.now();
+        S.endHist = []; S.lastSeek = performance.now();
         break;
       case 'progress':
-        sampleBandwidth(v);
         if (S.held) gateCheck();
         break;
       case 'loadstart':
         // Feeds recycle one <video> for the next clip. A hold belongs to the old
         // source: drop it and let the site start the new one itself.
         if (S.held && !(S.ad && performance.now() - S.ad.setAt <= 5000)) { release(false); updateHud(v); }
-        S.dlSample = null; S.dlRate = 0; S.dlSamples = 0;
+        S.deepened = false;
         // new source, new level list -- unless the reload is our own quality switch
         if (S.ad && performance.now() - S.ad.setAt > 5000) { S.ad.forced = -1; S.ad.repeat = 0; S.applyTries = 0; }
         break;
@@ -790,6 +817,7 @@
     S.held = true;            // set BEFORE pause() so the pause handler keeps intent
     S.gateSince = now;
     S.lastBuf = buf; S.lastGrow = now;
+    S.fill = { t: now, buf: buf, steps: 0 };
     selfPause = true;
     try { v.pause(); } finally { selfPause = false; }
     startTicker();
@@ -804,7 +832,8 @@
     const now = performance.now();
     const buf = bufferAhead(v);
     // (a drop = the user seeked during the hold: start watching growth afresh)
-    if (buf > S.lastBuf + 0.25 || buf < S.lastBuf - 1) { S.lastBuf = buf; S.lastGrow = now; }
+    if (buf > S.lastBuf + 0.25) { S.lastBuf = buf; S.lastGrow = now; S.fill.steps++; }
+    else if (buf < S.lastBuf - 1) { S.lastBuf = buf; S.lastGrow = now; S.fill = { t: now, buf: buf, steps: 0 }; }
     const waited = (now - S.gateSince) > CFG.maxStartupWaitMs;
     // the player's own buffer cap is often below our target; once it stops
     // growing there is nothing more to wait for
@@ -880,6 +909,7 @@
       hud.appendChild(document.createTextNode(''));
     }
     parent.appendChild(hud);
+    S.hudW = 0;
     return hud;
   }
 
@@ -899,7 +929,8 @@
   // (compositor work, no layout), kept inside the viewport.
   function placeHud(r) {
     const pos = String(CFG.hudPosition).split('-'); // e.g. ['top', 'left']
-    const w = hud.offsetWidth, h = hud.offsetHeight, m = 12;
+    if (!S.hudW) { S.hudW = hud.offsetWidth; S.hudH = hud.offsetHeight; } // measured once per text change
+    const w = S.hudW, h = S.hudH, m = 12;
     let x = pos[1] === 'right' ? r.right - w - m : r.left + m;
     let y = pos[0] === 'bottom' ? r.bottom - h - m : r.top + m;
     x = Math.max(4, Math.min(x, window.innerWidth - w - 4));
@@ -992,7 +1023,7 @@
       (S.held ? '\nrebuffering…' : '');
     const el = ensureHud();
     if (out !== S.lastHud) { // touch the DOM only when something changed
-      S.lastHud = out;
+      S.lastHud = out; S.hudW = 0;
       // mutate the existing text node (characterData) instead of replacing
       // children, so page/ad-blocker childList observers are not woken up
       el.firstChild.data = out;
@@ -1026,9 +1057,11 @@
     try {
       let budget = 5000;
       const walk = (root) => {
-        const els = root.querySelectorAll('*');
-        for (let i = 0; i < els.length && budget > 0; i++, budget--) {
-          const sr = els[i].shadowRoot;
+        // a TreeWalker stops at the budget; querySelectorAll('*') would first
+        // collect every element of a huge page
+        const tw = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        while (budget-- > 0 && tw.nextNode()) {
+          const sr = tw.currentNode.shadowRoot;
           if (!sr) continue;
           const vids = sr.querySelectorAll('video');
           for (let j = 0; j < vids.length; j++) watchIfShadowed(vids[j]);
