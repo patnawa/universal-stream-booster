@@ -11,11 +11,15 @@ behave better on any site:
   and stepped back up when things recover.
 - **Rebuffers cleanly**: playback starts immediately; on a real stall it
   refills the buffer in one pause instead of stuttering.
-- **Stats HUD** in the corner: current quality, seconds buffered, and whether
+- **Stats HUD** in the corner: version, current quality, seconds buffered, and whether
   quality is network- or CPU-limited.
 
 It is built to cost nothing on pages without video: no MutationObserver, no
 always-on timers. One 1 Hz timer runs only while a video is playing.
+
+The badge adds `MP4 (browser buffer)` (or the like) when the site plays a plain
+file. The browser then decides how far ahead to download, often only 2-20
+seconds, and neither the page nor this extension can change it.
 
 ## Supported players
 
@@ -41,9 +45,11 @@ variable in Vue's `<script setup>`), and HLS played by the browser itself.
 `extension/early.js` notes dash.js players as they are created; the userscript
 does not have it, so there dash.js is only found through a framework or global.
 
-On Vidstack and dash.js the player's own automatic quality stays on; the booster only limits
-it to what the screen and PC can handle, and deepens the buffer. A quality you
-pick in the player's menu is never overridden.
+On hls.js, Vidstack and dash.js the player's own automatic quality stays on (or
+is switched on when the site pinned a level); the booster only limits it to what
+the screen and PC can handle, and deepens the buffer. A quality you pick in the
+player's menu is never overridden, so on a connection too slow for it the video
+will pause to load. Pick *Auto* to hand control back.
 
 ### Social feeds (X, Facebook, Instagram, TikTok, Reddit)
 
@@ -93,6 +99,7 @@ extension.
 | `showHud` | `true` | Show the stats badge. |
 | `hudAutoHide` | `true` | Fade the badge in when the mouse moves and out when it rests. `false` = always visible. |
 | `hudHideMs` | `2500` | How long after the last mouse movement the badge fades out. |
+| `hudTopOffset` | `56` | Distance in pixels between the top edge of the video and the badge. |
 | `hudPosition` | `top-left` | Corner of the video the badge sits in: `top-left`, `top-right`, `bottom-left`, `bottom-right`. |
 
 ## Keeping the two copies in sync
@@ -104,3 +111,14 @@ After editing `content.js`:
 { head -n 9 universal-stream-booster.user.js; cat extension/content.js; } > /tmp/usb.js \
   && mv /tmp/usb.js universal-stream-booster.user.js
 ```
+
+## Tests
+
+```sh
+node tests/run.mjs            # everything, about 80 seconds
+node tests/run.mjs dash5 pick # only these
+```
+
+Needs Node 22+, Chrome, Edge or Brave, and internet access: the pages in
+`tests/pages/` load the real player libraries and public test streams. Set
+`CHROME` to use a specific browser.

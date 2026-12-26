@@ -1,7 +1,9 @@
 (function () {
   'use strict';
   if (window.__universalStreamBooster) return; // never double-install in one frame
-  window.__universalStreamBooster = 11;
+  window.__universalStreamBooster = 12;
+
+  const VERSION = '3.8'; // keep equal to manifest.json (tests/run.mjs checks)
 
   // ---- Tunables -----------------------------------------------------------
   const CFG = {
@@ -37,6 +39,7 @@
     hudHideMs: 2500,          // ...this long after the last movement
     hudPosition: 'top-left',  // corner OF THE VIDEO: top-left | top-right | bottom-left | bottom-right
                               // (the bottom corners sit on top of most players' controls)
+    hudTopOffset: 56,         // distance below the top edge, clear of the site's title bar
     tickMs: 1000,             // HUD/gate tick, only runs while playing or holding
     maxPlayerBindTries: 20,   // stop looking for a player API after this many ticks
     // --- main-video autodetection ---
@@ -474,36 +477,110 @@
     return bitrate > 0 ? Math.min(sec, CFG.playerBufferMB * 8e6 / bitrate) : sec;
   }
 
-  // Vidstack keeps its hls.js private, but its player element answers a
-  // 'find-media-player' event with the player object. Its automatic quality is
-  // left running (it reacts to the network faster than we can); the booster
-  // only sets the ceiling, for the screen and for a PC that drops frames.
-  const ourCaps = new WeakMap(); // hls instance -> the ceiling we set on it
-  function vidstackAdapter(v) {
-    const el = v.closest && v.closest('[data-media-player], media-player');
-    if (!el) return null;
-    let p = null;
-    el.dispatchEvent(new CustomEvent('find-media-player', { detail: (x) => { p = x; } }));
-    const h = p && p.provider && p.provider.instance;
-    if (!h || h.media !== v || !Array.isArray(h.levels) || typeof h.on !== 'function') return null;
-    const locked = () => h.autoLevelEnabled === false;
+  // --- hls.js, shared by plain hls.js sites and Vidstack ---
+  // Its automatic quality reacts to the network faster than we can, so it is
+  // left running (or switched on) and the booster only sets the ceiling, for the
+  // screen and for a PC that drops frames.
+  //
+  // Many sites pin a level when the video loads, which turns automatic quality
+  // off. That pin is undone once the speed is known. A level the user picks in
+  // the player's menu is different: it stays, also on that site's next video.
+  // The two are told apart by whether a click or key press came just before.
+  const ourCaps = new WeakMap();   // hls instance -> { ours, site }: ceilings set by us and by the site
+  const pinStates = new WeakMap(); // hls instance -> { pick, loading, ceded, blind, raw }
+  const PICK_KEY = '__usb_quality_pick';
+  let lastGesture = -1e9, gesturesWatched = false;
+
+  function savedPick() {
+    try { return +localStorage.getItem(PICK_KEY) || 0; } catch (e) { return 0; }
+  }
+  function savePick(height) {
+    try {
+      if (height) localStorage.setItem(PICK_KEY, height);
+      else localStorage.removeItem(PICK_KEY);
+    } catch (e) {}
+  }
+
+  function watchPins(h) {
+    if (pinStates.has(h)) return pinStates.get(h);
+    const st = { pick: false, loading: false, ceded: 0, blind: false, raw: {} };
+    pinStates.set(h, st);
+    if (!gesturesWatched) {
+      gesturesWatched = true;
+      ['pointerdown', 'pointerup', 'click', 'keydown'].forEach((t) => {
+        document.addEventListener(t, (e) => { if (e.isTrusted) lastGesture = performance.now(); }, { capture: true, passive: true });
+      });
+    }
+    const heightOf = (i) => (h.levels[i] && h.levels[i].height) || 0;
+    if (h.autoLevelEnabled === false && savedPick() && heightOf(h.loadLevel) === savedPick()) st.pick = true;
+
+    ['currentLevel', 'nextLevel', 'loadLevel'].forEach((name) => {
+      let d = null;
+      for (let o = h; o && !d; o = Object.getPrototypeOf(o)) d = Object.getOwnPropertyDescriptor(o, name);
+      if (!d || !d.set || !d.get) { st.raw[name] = (i) => { h[name] = i; }; return; }
+      const raw = st.raw[name] = (i) => d.set.call(h, i);
+      Object.defineProperty(h, name, {
+        configurable: true, enumerable: false,
+        get: () => d.get.call(h),
+        set: (i) => {                                          // only the site comes through here
+          const byUser = !st.loading && performance.now() - lastGesture < 1500;
+          if (!(i >= 0)) {                                     // "Auto"
+            st.pick = false;
+            if (byUser) savePick(0);
+            if (S.ad && S.ad.key === h) S.ad.forced = -1;      // set our ceiling again
+          } else if (byUser) {
+            st.pick = true; savePick(heightOf(i));
+          } else if (savedPick() && heightOf(i) === savedPick()) {
+            st.pick = true;                                    // the site restored the user's choice
+          } else if (!st.pick && !st.blind && h.autoLevelEnabled !== false && st.ceded < 3) {
+            st.ceded++;                                        // pinned by the site: stay automatic
+            return;                                            // (but do not fight it for ever)
+          }
+          raw(i);
+        },
+      });
+    });
+    h.on('hlsManifestLoading', () => { st.loading = true; });
+    h.on('hlsManifestParsed', () => { setTimeout(() => { st.loading = false; }, 500); });
+    return st;
+  }
+
+  // st: the pin state on plain hls.js sites; null on Vidstack, whose own menu
+  // keeps track of what the user picked.
+  function hlsControl(name, h, v, st) {
+    const isAuto = () => h.autoLevelEnabled !== false;
+    const locked = () => (st ? st.pick : !isAuto());
+    const put = (prop, i) => { if (st) st.raw[prop](i); else h[prop] = i; };
+    const reapply = () => { if (S.ad && S.ad.key === h) { S.ad.forced = -1; S.applyTries = 0; } };
+    // a site with its own loader may never report speeds: the estimate then stays at its default
+    const measured = () => h.bandwidthEstimate > 0 && h.bandwidthEstimate !== h.config.abrEwmaDefaultEstimate;
     let upTicks = 0, lastSwap = -1e9;
     return {
-      name: 'vidstack', key: h, abr: true, locked: locked,
+      name: name, key: h, locked: locked,
+      get abr() { return isAuto() && !(st && st.blind); },
       levels: () => h.levels.map((l) => ({ height: fullHeight(l), bitrate: l.bitrate || 0 })),
-      set: (i) => {
-        const cap = i >= h.levels.length - 1 ? -1 : i;
+      set: (i, gentle) => {
+        if (st && st.pick) return;
+        if (st && (st.blind || !isAuto())) {                   // no working automatic quality: force the level
+          if (!isAuto() && h.loadLevel === i) return;
+          put(gentle ? 'loadLevel' : 'nextLevel', i);          // gentle keeps what is buffered
+          return;
+        }
         const cur = h.autoLevelCapping;
-        if (cur >= 0 && cur !== ourCaps.get(h)) return; // the site's own limit (data saver, codec)
-        ourCaps.set(h, cap);
+        const caps = ourCaps.get(h) || { ours: null, site: -1 };
+        if (cur !== caps.ours) caps.site = cur;                // the site's own limit (data saver, player size)
+        let cap = i >= h.levels.length - 1 ? -1 : i;
+        if (caps.site >= 0) cap = cap >= 0 ? Math.min(cap, caps.site) : caps.site; // only ever go below it
+        caps.ours = cap; ourCaps.set(h, caps);
         if (cur === cap) return;
         h.autoLevelCapping = cap;
         // too heavy a level is already buffered: replace it now, not a minute from now
-        if (cap >= 0 && h.currentLevel > cap && !locked()) h.nextLevel = -1;
+        if (cap >= 0 && h.currentLevel > cap && !locked()) put('nextLevel', -1);
       },
       bw: () => h.bandwidthEstimate || 0,
+      // maxMaxBufferLength is left alone: hls.js lowers it when memory runs out
       deepen: (sec) => {
-        if (navigator.deviceMemory <= 2) return;        // low-memory device: keep the site's setting
+        if (navigator.deviceMemory <= 2) return;               // low-memory device: keep the site's setting
         const top = h.levels[h.autoLevelCapping >= 0 ? h.autoLevelCapping : h.levels.length - 1];
         const s = fitBuffer(sec, top && top.bitrate);
         if (h.config && h.config.maxBufferLength < s) h.config.maxBufferLength = s;
@@ -513,51 +590,53 @@
         return !!(l && l.details && l.details.live);
       },
       stale: () => h.media !== v,
-      // Automatic quality only improves what is downloaded next, so after a slow
-      // spell a deep buffer keeps showing the old low-res picture. Once a better
-      // level is affordable twice over, replace the buffer. Called every second.
       refresh: () => {
-        const now = performance.now(), cur = h.levels[h.currentLevel], next = h.levels[h.nextAutoLevel];
-        const better = !locked() && cur && next && next.height > cur.height &&
+        if (locked()) return;
+        const now = performance.now();
+        if (st && measured() && (st.blind || !isAuto())) {     // speed known: hand over to automatic
+          st.blind = false;
+          put('loadLevel', -1);
+          S.netDrop = 0;
+          reapply();
+          return;
+        }
+        if (st && !st.blind && isAuto() && !measured() && bufferAhead(v) >= 10) {
+          st.blind = true;                                     // plays well but never measures: choose for it
+          reapply();
+          return;
+        }
+        // Automatic quality only improves what is downloaded next, so after a slow
+        // spell a deep buffer keeps showing the old low-res picture. Once a better
+        // level is affordable twice over, replace the buffer.
+        const cur = h.levels[h.currentLevel], next = h.levels[h.nextAutoLevel];
+        const better = isAuto() && cur && next && next.height > cur.height &&
           bufferAhead(v) >= 10 && h.bandwidthEstimate > next.bitrate * 2;
         if (!better) { upTicks = 0; return; }
-        if (++upTicks < 5 || now - lastSwap < 30000) return; // 5s: it may be about to show anyway
+        if (++upTicks < 5 || now - lastSwap < 30000) return;   // 5s: it may be about to show anyway
         upTicks = 0; lastSwap = now;
-        h.nextLevel = -1;                                    // stays automatic, refetches ahead
+        put('nextLevel', -1);                                  // stays automatic, refetches ahead
       },
       label: () => '', // the decoded size: films are often cropped, but it is what is on screen
       on: (cb) => { h.on('hlsManifestParsed', cb); h.on('hlsLevelsUpdated', cb); },
     };
   }
 
+  // Vidstack keeps its hls.js private, but its player element answers a
+  // 'find-media-player' event with the player object.
+  function vidstackAdapter(v) {
+    const el = v.closest && v.closest('[data-media-player], media-player');
+    if (!el) return null;
+    let p = null;
+    el.dispatchEvent(new CustomEvent('find-media-player', { detail: (x) => { p = x; } }));
+    const h = p && p.provider && p.provider.instance;
+    if (!h || h.media !== v || !Array.isArray(h.levels) || typeof h.on !== 'function') return null;
+    return hlsControl('vidstack', h, v, null);
+  }
+
   function hlsAdapter(v) {
     const h = hlsFor(v);
-    if (!h) return null;
-    return {
-      name: 'hls.js', key: h,
-      levels: () => h.levels.map((l) => ({ height: fullHeight(l), bitrate: l.bitrate || 0 })),
-      set: (i, gentle) => {
-        if (h.autoLevelEnabled === false && h.loadLevel === i) return;
-        if (gentle) h.loadLevel = i;   // applies to the next fragments, buffer kept
-        else h.nextLevel = i;          // replaces the buffer ahead (startup: swap out the low-res start)
-      },
-      bw: () => h.bandwidthEstimate || 0,
-      // maxMaxBufferLength is left alone: hls.js lowers it when memory runs out
-      deepen: (sec) => {
-        const s = fitBuffer(sec, Math.max(0, ...h.levels.map((l) => l.bitrate || 0)));
-        if (h.config && h.config.maxBufferLength < s) h.config.maxBufferLength = s;
-      },
-      stale: () => h.media !== v,
-      live: () => {
-        const l = h.levels[h.currentLevel >= 0 ? h.currentLevel : h.loadLevel];
-        return !!(l && l.details && l.details.live);
-      },
-      label: () => {
-        const l = h.levels[h.currentLevel];
-        return l && l.height ? l.height + 'p' : '';
-      },
-      on: (cb) => { h.on('hlsManifestParsed', cb); h.on('hlsLevelsUpdated', cb); },
-    };
+    if (!h || !h.levels.length) return null;                   // manifest not in yet: look again next tick
+    return hlsControl('hls.js', h, v, watchPins(h));
   }
 
   // dash.js: its automatic quality stays on under a bitrate ceiling. Versions 4
@@ -1204,7 +1283,7 @@
     if (!S.hudW) { S.hudW = hud.offsetWidth; S.hudH = hud.offsetHeight; } // measured once per text change
     const w = S.hudW, h = S.hudH, m = 12;
     let x = pos[1] === 'right' ? r.right - w - m : r.left + m;
-    let y = pos[0] === 'bottom' ? r.bottom - h - m : r.top + m;
+    let y = pos[0] === 'bottom' ? r.bottom - h - m : r.top + CFG.hudTopOffset;
     x = Math.max(4, Math.min(x, window.innerWidth - w - 4));
     y = Math.max(4, Math.min(y, window.innerHeight - h - 4));
     const t = 'translate3d(' + Math.round(x) + 'px,' + Math.round(y) + 'px,0)';
@@ -1277,6 +1356,18 @@
     return q;
   }
 
+  // A plain file (or HLS played by the browser itself) is buffered by the
+  // browser, often only a few seconds ahead, and a page cannot change that. Say
+  // so, or a low number looks like a fault. Players that feed the video
+  // themselves use a blob: address.
+  function sourceNote(v) {
+    const src = v.currentSrc || '';
+    if (!/^https?:/i.test(src)) return '';
+    const m = /\.(mp4|m4v|webm|mov|mkv|ogv|m3u8)$/i.exec(src.split(/[?#]/)[0]);
+    const type = !m ? 'file' : /m3u8/i.test(m[1]) ? 'HLS' : m[1].toUpperCase();
+    return '  |  ' + type + ' (browser buffer)';
+  }
+
   function updateHud(v) {
     if (!CFG.showHud || !v) return;
     // the <video> or its iframe is fullscreen: the HUD is not painted, skip the DOM work
@@ -1291,8 +1382,8 @@
     const tgt = currentTarget();
     const bar = tgt > 0 ? Math.max(0, Math.min(10, Math.round((buf / tgt) * 10))) : 10;
     const out =
-      'quality: ' + qualityLabel(v) +
-      '  |  buffer: ' + buf + 's ' + '|'.repeat(bar) +
+      'v' + VERSION + '  |  quality: ' + qualityLabel(v) +
+      '  |  buffer: ' + buf + 's ' + '|'.repeat(bar) + sourceNote(v) +
       (S.held ? '\nrebuffering…' : '');
     const el = ensureHud();
     if (out !== S.lastHud) { // touch the DOM only when something changed

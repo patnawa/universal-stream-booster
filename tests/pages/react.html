@@ -1,0 +1,25 @@
+<!doctype html><title>React, hls.js in a ref, level pinned by the site</title><style>video{width:1280px;height:720px;display:block}</style>
+<div id=r></div>
+<script type="module">
+import React from 'https://esm.sh/react@19';
+import {createRoot} from 'https://esm.sh/react-dom@19/client';
+import Hls from 'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.mjs';
+const h = React.createElement;
+function Player() {
+  const v = React.useRef(null), hls = React.useRef(null);
+  const [n, setN] = React.useState(0);
+  window.nextVideo = () => setN((x) => x + 1);
+  React.useEffect(() => {
+    const x = hls.current = new Hls();
+    // remembers the user's choice, otherwise pins the top level
+    x.on('hlsManifestParsed', () => { x.currentLevel = window.siteChoice ?? x.levels.length - 1; v.current.play(); });
+    x.loadSource('https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8');
+    x.attachMedia(v.current);
+    return () => x.destroy();
+  }, [n]);
+  const pick = (i) => () => { window.siteChoice = i; hls.current.currentLevel = i; };
+  return h('div', null, h('video', {ref: v, muted: true}),
+    h('button', {id: 'q480', onClick: pick(2)}, '480p'), h('button', {id: 'auto', onClick: pick(-1)}, 'Auto'));
+}
+createRoot(document.getElementById('r')).render(h(Player));
+</script>
