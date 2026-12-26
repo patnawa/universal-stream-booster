@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Universal Stream Booster
 // @namespace    https://github.com/patnawa/universal-stream-booster
-// @version      3.5
+// @version      3.7
 // @description  Autodetects the main video on any site, picks the best sustainable quality, rebuffers cleanly on stalls, shows a stats HUD
 // @match        *://*/*
 // @grant        none
@@ -10,7 +10,7 @@
 (function () {
   'use strict';
   if (window.__universalStreamBooster) return; // never double-install in one frame
-  window.__universalStreamBooster = 9;
+  window.__universalStreamBooster = 11;
 
   // ---- Tunables -----------------------------------------------------------
   const CFG = {
@@ -20,6 +20,7 @@
     adaptQuality: true,       // step down on stalls / dropped frames, back up when healthy
     stallsToStepDown: 2,      // real stalls within stallWindowMs before stepping down
     stallWindowMs: 60000,
+    starveMs: 6000,           // frozen on an empty buffer this long (e.g. after a seek) => step down hard
     drainBufferSec: 3,        // buffer this low AND filling slower than real time => step down
     stepUpWaitMs: 30000,      // trouble-free time before trying one level higher
     stepUpMaxWaitMs: 300000,  // a failed step-up doubles the wait, up to this
@@ -32,6 +33,8 @@
     resumeBufferSec: 15,      // rebuffer target after a stall
     fastResumeSec: 5,         // ...but resume this early when the buffer refills faster than it plays
     playerBufferSec: 60,      // ask the player to buffer this far ahead (hls.js, Shaka, Video.js); 0 = leave it
+    playerBufferMB: 110,      // ...but no more than this: browsers cap video buffers near 150 MB (4K)
+    noHoldHosts: ['fli.cx'],  // sites that refill after a stall themselves: never pause there
     maxStartupWaitMs: 12000,  // never hold playback longer than this
     minBufferFloorSec: 3,     // stall-release needs at least this much buffered
     stallReleaseMs: 2500,     // buffer stopped growing this long => player is full, resume
@@ -61,7 +64,7 @@
   //
   // Site support is generic: the stall hold and HUD work on any HTML5 <video>.
   // Choosing quality needs a player API, found by the adapters below
-  // (JW Player, Video.js, Shaka, YouTube, hls.js, Plyr). Without one the
+  // (JW Player, Video.js, Shaka, YouTube, Vidstack, hls.js, dash.js, Plyr). Without one the
   // booster still rebuffers on stalls and shows the real decoded resolution.
   //
   // Playback policy (modelled on how YouTube behaves):
@@ -86,7 +89,7 @@
     rungs: [], pos: 0,              // usable levels [{h, bitrate}], low to high / current rung
     stalls: [], lastTrouble: -1e9, lastStep: -1e9, lastStepUp: -1e9, lastSeek: -1e9,
     upWait: 0, drainTicks: 0, endHist: [], fq: null, maxShown: 0, upBitrate: 0, bwDeferAt: 0,
-    badWins: 0, lastVh: 0, vhChangedAt: -1e9, cpuWait: 0, lastCpuUp: -1e9,
+    starveAt: 0, badWins: 0, lastVh: 0, vhChangedAt: -1e9, cpuWait: 0, lastCpuUp: -1e9,
     resumeAt: 0, noGate: false,     // resume watchdog / holds disabled for this video
     hudVisible: false, hudUntil: 0, hudTimer: null, hudOff: false, hudXf: '',
     hudW: 0, hudH: 0,
@@ -193,9 +196,93 @@
   //     bw()?,                      player's throughput estimate, bits/s
   //     live()?,                    true when the stream is live
   //     deepen(sec)?,               raise the player's forward buffer goal to sec
+  //     abr?,                       true when set() is only a ceiling and the player
+  //                                 keeps adapting to the network below it
+  //     refresh()?,                 per-second hook while playing (swap out a low-res buffer)
+  //     locked()?,                  true when the user picked a fixed quality
+  //     stale()?,                   true when the player object no longer drives v
   //     label() -> string|'',       current quality for the HUD
   //     play()?,                    preferred resume path
   //     on(cb)? }                   call cb when the level list changes
+
+  // Many sites bundle their player library, so no global points at the player
+  // object. Frameworks do leave a trail from the <video> to the component that
+  // holds it. ok(x) decides whether x is the wanted player for this video.
+  // Not reachable: players kept only in a closure (e.g. Vue <script setup>).
+  function findPlayer(v, ok) {
+    let hit = null;
+    const test = (x) => {
+      if (hit || !x || typeof x !== 'object') return !!hit;
+      try { if (ok(x)) hit = x.__v_raw || x; } catch (e) {}   // __v_raw: behind Vue's reactive proxy
+      return !!hit;
+    };
+    // x itself, or a ref / small wrapper around it
+    const near = (x) => {
+      if (!x || typeof x !== 'object' || x.nodeType) return !!hit;
+      if (test(x)) return true;
+      for (const k of ['current', 'value', 'hls', '_hls', 'dash', 'shaka', 'player', 'api', 'instance']) {
+        try { if (test(x[k])) return true; } catch (e) {}
+      }
+      return false;
+    };
+    const fields = (o) => {
+      if (!o || typeof o !== 'object') return false;
+      let keys = [];
+      try { keys = Object.keys(o); } catch (e) {}
+      for (let i = 0; i < keys.length && i < 200; i++) {
+        try { if (near(o[keys[i]])) return true; } catch (e) {}
+      }
+      return false;
+    };
+
+    // custom elements: <hls-video>, <dash-video>, <shaka-video>, <mux-player>
+    for (let r = v.getRootNode(), n = 0; r && r.host && n < 5; n++, r = r.host.getRootNode()) {
+      for (const k of ['api', '_hls', 'hls', 'player']) {
+        try { if (test(r.host[k])) return hit; } catch (e) {}
+      }
+    }
+    if (fields(v)) return hit;                                // v.hls, v.player, ...
+
+    // page globals (plain data only: never run a page's getters)
+    const globals = Object.getOwnPropertyNames(window);
+    for (let i = globals.length - 1, n = 0; i >= 0 && n < 400; i--, n++) { // newest first
+      const d = Object.getOwnPropertyDescriptor(window, globals[i]);
+      if (d && d.value && typeof d.value === 'object' && d.value !== window && near(d.value)) return hit;
+    }
+
+    // React: component refs and state, from the video's component upwards
+    const rk = Object.keys(v).find((k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+    let f = rk && v[rk];
+    for (let depth = 0; f && depth < 40; depth++, f = f.return) {
+      try {
+        if (f.stateNode && !f.stateNode.nodeType && fields(f.stateNode)) return hit; // class component
+        let m = f.memoizedState;                              // function component: list of hooks
+        for (let n = 0; m && typeof m === 'object' && 'next' in m && n < 300; n++, m = m.next) {
+          if (near(m.memoizedState)) return hit;
+        }
+      } catch (e) {}
+    }
+
+    // Vue: version 2 marks each component's element, version 3 only the app root
+    for (let el = v; el; el = el.parentElement) {
+      for (let c = el.__vue__, n = 0; c && n < 40; c = c.$parent, n++) if (fields(c)) return hit;
+      if (el.__vue_app__ && el._vnode) {
+        const todo = [el._vnode];
+        for (let n = 0; todo.length && n < 3000; n++) {
+          const node = todo.pop();
+          if (!node || typeof node !== 'object') continue;
+          const c = node.component;
+          if (c) {
+            if (fields(c.data) || fields(c.setupState) || fields(c.exposed) || fields(c.ctx)) return hit;
+            todo.push(c.subTree);
+          }
+          if (Array.isArray(node.children)) todo.push(...node.children);
+        }
+        break;
+      }
+    }
+    return null;
+  }
 
   function jwAdapter(v) {
     const jw = window.jwplayer;
@@ -276,6 +363,24 @@
     };
   }
 
+  // Shaka players pass every event through their own dispatchEvent.
+  const shakaByMedia = new WeakMap();
+  let shakaPatched = null;
+  function shakaFor(v) {
+    const P = window.shaka && window.shaka.Player;
+    if (P && P.prototype && shakaPatched !== P && typeof P.prototype.dispatchEvent === 'function') {
+      shakaPatched = P;
+      const orig = P.prototype.dispatchEvent;
+      P.prototype.dispatchEvent = function () {
+        try { const m = this.getMediaElement(); if (m) shakaByMedia.set(m, this); } catch (e) {}
+        return orig.apply(this, arguments);
+      };
+    }
+    const ok = (x) => typeof x.getVariantTracks === 'function' && typeof x.getMediaElement === 'function' && x.getMediaElement() === v;
+    const known = shakaByMedia.get(v);
+    return known && ok(known) ? known : findPlayer(v, ok);
+  }
+
   function shakaAdapter(v) {
     let p = null;
     try { p = v.ui && v.ui.getControls && v.ui.getControls().getPlayer(); } catch (e) {}
@@ -283,6 +388,7 @@
       const g = window.player;
       try { if (g && g.getVariantTracks && g.getMediaElement && g.getMediaElement() === v) p = g; } catch (e) {}
     }
+    if (!p) p = shakaFor(v);
     if (!p || !p.getVariantTracks) return null;
     const tracks = () => {
       const all = p.getVariantTracks() || [];
@@ -291,12 +397,12 @@
     };
     return {
       name: 'shaka', key: p,
-      levels: () => tracks().map((t) => ({ height: t.height || 0, bitrate: t.bandwidth || 0 })),
-      set: (i) => {
+      levels: () => tracks().map((t) => ({ height: fullHeight(t), bitrate: t.bandwidth || 0 })),
+      set: (i, gentle) => {
         const t = tracks()[i];
         if (!t || t.active) return;
         p.configure({ abr: { enabled: false } });
-        p.selectVariantTrack(t, false);
+        p.selectVariantTrack(t, !gentle, 5); // not gentle: refetch all but the next 5s
       },
       label: () => {
         const t = (p.getVariantTracks() || []).find((x) => x.active);
@@ -308,6 +414,8 @@
         if (c && c.streaming.bufferingGoal < sec) p.configure({ streaming: { bufferingGoal: sec } });
       },
       live: () => !!(p.isLive && p.isLive()),
+      stale: () => p.getMediaElement() !== v,
+      on: (cb) => { p.addEventListener('trackschanged', cb); },
     };
   }
 
@@ -361,7 +469,74 @@
     add(() => window.dp && window.dp.plugins && window.dp.plugins.hls);
     add(() => window.art && window.art.hls);
     add(() => (window.Artplayer.instances.find((a) => a.video === v) || {}).hls);
-    return cands.find(ok) || null;
+    return cands.find(ok) || findPlayer(v, ok);
+  }
+
+  // Widescreen films are encoded without their black bars: 1920x800 is "1080p"
+  // and 3840x1600 is 4K. Compare levels by the 16:9 frame they belong to.
+  function fullHeight(l) {
+    return Math.max(l.height || 0, Math.round((l.width || 0) * 9 / 16));
+  }
+
+  // Seconds of video at this bitrate that fit the byte budget, at most sec.
+  function fitBuffer(sec, bitrate) {
+    return bitrate > 0 ? Math.min(sec, CFG.playerBufferMB * 8e6 / bitrate) : sec;
+  }
+
+  // Vidstack keeps its hls.js private, but its player element answers a
+  // 'find-media-player' event with the player object. Its automatic quality is
+  // left running (it reacts to the network faster than we can); the booster
+  // only sets the ceiling, for the screen and for a PC that drops frames.
+  const ourCaps = new WeakMap(); // hls instance -> the ceiling we set on it
+  function vidstackAdapter(v) {
+    const el = v.closest && v.closest('[data-media-player], media-player');
+    if (!el) return null;
+    let p = null;
+    el.dispatchEvent(new CustomEvent('find-media-player', { detail: (x) => { p = x; } }));
+    const h = p && p.provider && p.provider.instance;
+    if (!h || h.media !== v || !Array.isArray(h.levels) || typeof h.on !== 'function') return null;
+    const locked = () => h.autoLevelEnabled === false;
+    let upTicks = 0, lastSwap = -1e9;
+    return {
+      name: 'vidstack', key: h, abr: true, locked: locked,
+      levels: () => h.levels.map((l) => ({ height: fullHeight(l), bitrate: l.bitrate || 0 })),
+      set: (i) => {
+        const cap = i >= h.levels.length - 1 ? -1 : i;
+        const cur = h.autoLevelCapping;
+        if (cur >= 0 && cur !== ourCaps.get(h)) return; // the site's own limit (data saver, codec)
+        ourCaps.set(h, cap);
+        if (cur === cap) return;
+        h.autoLevelCapping = cap;
+        // too heavy a level is already buffered: replace it now, not a minute from now
+        if (cap >= 0 && h.currentLevel > cap && !locked()) h.nextLevel = -1;
+      },
+      bw: () => h.bandwidthEstimate || 0,
+      deepen: (sec) => {
+        if (navigator.deviceMemory <= 2) return;        // low-memory device: keep the site's setting
+        const top = h.levels[h.autoLevelCapping >= 0 ? h.autoLevelCapping : h.levels.length - 1];
+        const s = fitBuffer(sec, top && top.bitrate);
+        if (h.config && h.config.maxBufferLength < s) h.config.maxBufferLength = s;
+      },
+      live: () => {
+        const l = h.levels[h.currentLevel >= 0 ? h.currentLevel : h.loadLevel];
+        return !!(l && l.details && l.details.live);
+      },
+      stale: () => h.media !== v,
+      // Automatic quality only improves what is downloaded next, so after a slow
+      // spell a deep buffer keeps showing the old low-res picture. Once a better
+      // level is affordable twice over, replace the buffer. Called every second.
+      refresh: () => {
+        const now = performance.now(), cur = h.levels[h.currentLevel], next = h.levels[h.nextAutoLevel];
+        const better = !locked() && cur && next && next.height > cur.height &&
+          bufferAhead(v) >= 10 && h.bandwidthEstimate > next.bitrate * 2;
+        if (!better) { upTicks = 0; return; }
+        if (++upTicks < 5 || now - lastSwap < 30000) return; // 5s: it may be about to show anyway
+        upTicks = 0; lastSwap = now;
+        h.nextLevel = -1;                                    // stays automatic, refetches ahead
+      },
+      label: () => '', // the decoded size: films are often cropped, but it is what is on screen
+      on: (cb) => { h.on('hlsManifestParsed', cb); h.on('hlsLevelsUpdated', cb); },
+    };
   }
 
   function hlsAdapter(v) {
@@ -369,7 +544,7 @@
     if (!h) return null;
     return {
       name: 'hls.js', key: h,
-      levels: () => h.levels.map((l) => ({ height: l.height || 0, bitrate: l.bitrate || 0 })),
+      levels: () => h.levels.map((l) => ({ height: fullHeight(l), bitrate: l.bitrate || 0 })),
       set: (i, gentle) => {
         if (h.autoLevelEnabled === false && h.loadLevel === i) return;
         if (gentle) h.loadLevel = i;   // applies to the next fragments, buffer kept
@@ -377,7 +552,11 @@
       },
       bw: () => h.bandwidthEstimate || 0,
       // maxMaxBufferLength is left alone: hls.js lowers it when memory runs out
-      deepen: (sec) => { if (h.config && h.config.maxBufferLength < sec) h.config.maxBufferLength = sec; },
+      deepen: (sec) => {
+        const s = fitBuffer(sec, Math.max(0, ...h.levels.map((l) => l.bitrate || 0)));
+        if (h.config && h.config.maxBufferLength < s) h.config.maxBufferLength = s;
+      },
+      stale: () => h.media !== v,
       live: () => {
         const l = h.levels[h.currentLevel >= 0 ? h.currentLevel : h.loadLevel];
         return !!(l && l.details && l.details.live);
@@ -387,6 +566,74 @@
         return l && l.height ? l.height + 'p' : '';
       },
       on: (cb) => { h.on('hlsManifestParsed', cb); h.on('hlsLevelsUpdated', cb); },
+    };
+  }
+
+  // dash.js: its automatic quality stays on under a bitrate ceiling. Versions 4
+  // and 5 name the level functions differently.
+  const ourDashCaps = new WeakMap(); // player -> the ceiling we set, kbit/s
+  const dashLevels = new WeakMap();  // player -> its full level list
+  function dashAdapter(v) {
+    const ok = (x) => typeof x.getVideoElement === 'function' && typeof x.updateSettings === 'function' && x.getVideoElement() === v;
+    let p = null;
+    (window.__usbDash || []).forEach((x) => {                 // noted by early.js
+      try { if (ok(x)) p = x; } catch (e) {}
+    });
+    if (!p) try {
+      const el = v.closest('[data-media-player], media-player'); // Vidstack
+      if (el) el.dispatchEvent(new CustomEvent('find-media-player', { detail: (x) => {
+        const d = x && x.provider && x.provider.instance;
+        if (d && ok(d)) p = d;
+      } }));
+    } catch (e) {}
+    if (!p) try { const d = window.dp.plugins.dash; if (ok(d)) p = d; } catch (e) {}
+    if (!p) p = findPlayer(v, ok);
+    if (!p) return null;
+    const v5 = typeof p.getRepresentationsByType === 'function';
+    // version 5 leaves levels above the ceiling out of its list: remember them
+    const list = () => {
+      const l = (v5 ? p.getRepresentationsByType('video') : p.getBitrateInfoListFor('video')) || [];
+      const all = dashLevels.get(p);
+      if (all && ourDashCaps.get(p) >= 0 && l.length < all.length) return all;
+      dashLevels.set(p, l);
+      return l;
+    };
+    const rate = (l) => (v5 ? l.bandwidth : l.bitrate) || 0;
+    const conf = () => p.getSettings().streaming;
+    const locked = () => conf().abr.autoSwitchBitrate.video === false;
+    return {
+      name: 'dash.js', key: p, abr: true, locked: locked,
+      levels: () => list().map((l) => ({ height: fullHeight(l), bitrate: rate(l) })),
+      set: (i) => {
+        const ls = list(), top = Math.max(...ls.map(rate));
+        const cap = rate(ls[i]) >= top ? -1 : Math.ceil(rate(ls[i]) / 1000);
+        const cur = conf().abr.maxBitrate.video;
+        if (cur >= 0 && cur !== ourDashCaps.get(p)) return;   // the site's own limit
+        ourDashCaps.set(p, cap);
+        if (cur === cap) return;
+        p.updateSettings({ streaming: { abr: { maxBitrate: { video: cap } } } });
+        if (cap < 0 || locked()) return;
+        // too heavy a level is already playing: replace the buffer now
+        const now = v5 ? p.getCurrentRepresentationForType('video') : ls[p.getQualityFor('video')];
+        if (!now || rate(now) <= rate(ls[i])) return;
+        if (v5) p.setRepresentationForTypeById('video', ls[i].id, true);
+        else p.setQualityFor('video', i, true);
+      },
+      deepen: (sec) => {
+        const ls = list(), cap = conf().abr.maxBitrate.video, b = conf().buffer;
+        const rates = ls.map(rate).filter((r) => !(cap >= 0) || r <= cap * 1000);
+        const s = Math.round(fitBuffer(sec, Math.max(0, ...rates)));
+        const want = {};
+        const raise = (k, to) => { if (typeof b[k] === 'number' && b[k] < to) want[k] = to; };
+        raise('bufferTimeAtTopQuality', s);
+        raise('bufferTimeAtTopQualityLongForm', s);
+        raise(v5 ? 'bufferTimeDefault' : 'stableBufferTime', Math.min(s, 30)); // below the top level
+        p.updateSettings({ streaming: { buffer: want } });
+      },
+      live: () => !!p.isDynamic(),
+      stale: () => { try { return p.getVideoElement() !== v; } catch (e) { return true; } },
+      label: () => '',
+      on: (cb) => { p.on('streamInitialized', () => { dashLevels.delete(p); cb(); }); },
     };
   }
 
@@ -402,7 +649,7 @@
     };
   }
 
-  const ADAPTERS = [jwAdapter, videojsAdapter, shakaAdapter, youtubeAdapter, hlsAdapter, plyrAdapter];
+  const ADAPTERS = [jwAdapter, videojsAdapter, shakaAdapter, youtubeAdapter, vidstackAdapter, hlsAdapter, dashAdapter, plyrAdapter];
 
   function bindAdapter() {
     const v = S.video;
@@ -503,8 +750,11 @@
     try { return (S.ad && S.ad.bw && S.ad.bw()) || 0; } catch (e) { return 0; }
   }
 
-  function stepDown(kind) {
+  // urgent: playback is frozen, so drop further and abandon the segment in flight
+  function stepDown(kind, urgent) {
     if (!S.ad || !CFG.adaptQuality || S.pos <= 0) return false;
+    if (kind === 'net' && S.ad.abr) return false;            // the player handles the network itself
+    if (S.ad.locked && S.ad.locked()) return false;          // the user's own choice
     const now = performance.now();
     if (kind === 'net') {
       // Where throughput is known, go straight to a level it can carry instead
@@ -512,6 +762,8 @@
       const bw = playerBw();
       let n = 1;
       while (bw && n < S.pos && S.rungs[S.pos - n].bitrate > bw * 0.8) n++;
+      // the estimate is stale while the first slow segment is still in flight
+      if (urgent) n = Math.max(n, Math.ceil(S.pos / 2));
       S.netDrop += n;
       // a step-up that did not survive: wait longer before the next attempt
       if (now - S.lastStepUp < 30000) S.upWait = Math.min(S.upWait * 2, CFG.stepUpMaxWaitMs);
@@ -521,7 +773,8 @@
     }
     S.badWins = 0;
     S.lastStep = now; S.stalls = []; S.drainTicks = 0; S.fq = null; S.bwDeferAt = 0;
-    applyQuality(true);
+    // a level the PC cannot decode must not play on from a deep buffer
+    applyQuality(!urgent && kind === 'net');
     return true;
   }
 
@@ -539,8 +792,20 @@
 
   function adaptTick(v) {
     if (!S.ad || !CFG.adaptQuality || v.paused || S.held) return;
+    if (S.ad.refresh && !v.seeking) try { S.ad.refresh(); } catch (e) {}
     const now = performance.now();
     const buf = bufferAhead(v);
+
+    // Frozen: a seek or a dead-slow segment left nothing to play. Stall counting
+    // cannot see this (one 'waiting' event, then silence), so watch the clock.
+    const nearEnd = isFinite(v.duration) && v.currentTime >= v.duration - 1;
+    if (v.readyState < 3 && buf < 0.5 && v.currentSrc && !nearEnd && !isLive(v)) {
+      if (!S.starveAt) S.starveAt = now;
+      else if (now - S.starveAt > CFG.starveMs) { S.starveAt = now; S.lastTrouble = now; stepDown('net', true); }
+    } else {
+      S.starveAt = 0;
+    }
+
     const settled = !v.seeking && v.currentTime > 5 &&
       now - S.lastStep > 10000 && now - S.lastSeek > 10000;
 
@@ -560,7 +825,7 @@
       S.drainTicks = 0;
     }
 
-    // Recovery: one rung back up after a trouble-free wait.
+    // Recovery: back up after a trouble-free wait.
     if (S.netDrop > 0 && settled && buf >= 5 &&
         now - S.lastStep > S.upWait && now - S.lastTrouble > S.upWait) {
       // where the player reports throughput, do not probe a level it cannot carry
@@ -574,6 +839,9 @@
         S.lastTrouble = now - S.upWait + 10000; // look again in 10s
       } else {
         S.netDrop--; S.bwDeferAt = 0;
+        // plenty of measured headroom: skip the rungs in between
+        for (let k = S.pos + 2; bw && !tooSlow && S.netDrop > 0 && S.rungs[k] &&
+             S.rungs[k].bitrate > 0 && S.rungs[k].bitrate * 2 < bw; k++) S.netDrop--;
         S.lastStep = now; S.lastStepUp = now; S.fq = null;
         // Measured headroom: replace the low-res buffer so the better picture
         // shows now, not minutes later. Blind or stale probe: keep the cushion.
@@ -629,6 +897,9 @@
   function tick() {
     const v = S.video;
     if (!v || !v.isConnected) { unbindVideo(); return; }
+    if (S.ad && S.ad.stale && S.ad.stale()) { // the player was rebuilt for a new source
+      S.ad = null; S.bindTries = 0; S.deepened = false;
+    }
     if (!S.ad) {
       if (S.bindTries < CFG.maxPlayerBindTries) { S.bindTries++; bindAdapter(); }
     } else if (S.ad.forced < 0 && S.applyTries < 30) {
@@ -660,8 +931,9 @@
     S.netDrop = 0; S.decodeDrop = 0; S.rungs = []; S.pos = 0;
     S.stalls = []; S.drainTicks = 0; S.endHist = []; S.fq = null;
     S.upWait = CFG.stepUpWaitMs; S.maxShown = 0; S.bwDeferAt = 0;
-    S.badWins = 0; S.lastVh = 0; S.cpuWait = CFG.cpuRetryMs;
-    S.resumeAt = 0; S.noGate = false;
+    S.starveAt = 0; S.badWins = 0; S.lastVh = 0; S.cpuWait = CFG.cpuRetryMs;
+    S.resumeAt = 0;
+    S.noGate = CFG.noHoldHosts.some((h) => location.hostname === h || location.hostname.endsWith('.' + h));
     S.userWantsPlay = !v.paused && !v.ended;
     // found mid-playback (extension loaded late, or took over from another
     // video): don't yank it. A video adopted on its own first 'play' still gates.
@@ -1008,6 +1280,7 @@
     try { if (S.ad) q = S.ad.label() || ''; } catch (e) {}
     if (!q && v.videoHeight) q = v.videoHeight + 'p'; // real decoded size, any site
     q = q || 'auto';
+    if (S.ad && S.ad.locked && S.ad.locked()) return q; // fixed by the user: our limits do not apply
     if (S.decodeDrop > 0) q += ' (cpu-limited)';
     else if (S.netDrop > 0) q += ' (net-limited)';
     return q;

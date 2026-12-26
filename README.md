@@ -25,13 +25,25 @@ Quality selection needs a player API. Adapters exist for:
 |---|---|
 | JW Player | tested |
 | YouTube | tested |
-| hls.js | tested |
+| hls.js | tested, including private copies inside React and Vue players, `<hls-video>` and Mux Player |
+| dash.js 4 and 5 | tested, also inside React and Vidstack |
 | Video.js | tested |
 | Plyr | tested |
-| Shaka, ArtPlayer, DPlayer | written, untested |
+| Vidstack | tested with hls.js and dash.js |
+| Shaka, ArtPlayer | tested |
+| DPlayer | tested with a custom hls.js type; its built-in `hls` type uses the browser's own HLS in recent Chrome, which offers no quality control |
 
 On any other site the stall rebuffering and HUD still work, and the HUD shows
 the real decoded resolution.
+
+Not reachable: a player object kept only in a closure (for example a local
+variable in Vue's `<script setup>`), and HLS played by the browser itself.
+`extension/early.js` notes dash.js players as they are created; the userscript
+does not have it, so there dash.js is only found through a framework or global.
+
+On Vidstack and dash.js the player's own automatic quality stays on; the booster only limits
+it to what the screen and PC can handle, and deepens the buffer. A quality you
+pick in the player's menu is never overridden.
 
 ### Social feeds (X, Facebook, Instagram, TikTok, Reddit)
 
@@ -74,7 +86,9 @@ extension.
 | `startupHold` | `false` | Also pause at startup to fill a deep buffer first. |
 | `resumeBufferSec` | `15` | Most buffer to refill before resuming after a stall. |
 | `fastResumeSec` | `5` | Resume this early instead when the buffer refills faster than it plays. |
-| `playerBufferSec` | `60` | Raise the player's own forward buffer goal to this (hls.js, Shaka, Video.js). `0` = leave it alone. |
+| `playerBufferSec` | `60` | Raise the player's own forward buffer goal to this (hls.js, dash.js, Vidstack, Shaka, Video.js). `0` = leave it alone. |
+| `playerBufferMB` | `110` | Size limit for that buffer on hls.js, Vidstack and dash.js, so 4K stays within the browser's memory quota. |
+| `noHoldHosts` | `['fli.cx']` | Sites that refill after a stall themselves; the booster never pauses there. |
 | `minDurationSec` | `60` | Never hold videos shorter than this. |
 | `showHud` | `true` | Show the stats badge. |
 | `hudAutoHide` | `true` | Fade the badge in when the mouse moves and out when it rests. `false` = always visible. |
