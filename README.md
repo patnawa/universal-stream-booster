@@ -17,8 +17,9 @@ behave better on any site:
 It is built to cost nothing on pages without video: no MutationObserver, no
 always-on timers. One 1 Hz timer runs only while a video is playing.
 
-The badge adds `MP4 (browser buffer)` (or the like) when the site plays a plain
-file. The browser then decides how far ahead to download, often only 2-20
+The badge ends with the kind of video: `HLS`, `DASH`, `YouTube`, or `stream` when
+it cannot be told. `MP4 (browser buffer)` (or the like) means the site plays a
+plain file. The browser then decides how far ahead to download, often only 2-20
 seconds, and neither the page nor this extension can change it.
 
 ## Supported players
@@ -99,7 +100,7 @@ extension.
 | `showHud` | `true` | Show the stats badge. |
 | `hudAutoHide` | `true` | Fade the badge in when the mouse moves and out when it rests. `false` = always visible. |
 | `hudHideMs` | `2500` | How long after the last mouse movement the badge fades out. |
-| `hudTopOffset` | `56` | Distance in pixels between the top edge of the video and the badge. |
+| `hudTopOffset` | `84` | Distance in pixels between the top edge of the video and the badge. |
 | `hudPosition` | `top-left` | Corner of the video the badge sits in: `top-left`, `top-right`, `bottom-left`, `bottom-right`. |
 
 ## Keeping the two copies in sync

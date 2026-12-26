@@ -3,7 +3,7 @@
   if (window.__universalStreamBooster) return; // never double-install in one frame
   window.__universalStreamBooster = 12;
 
-  const VERSION = '3.8'; // keep equal to manifest.json (tests/run.mjs checks)
+  const VERSION = '3.8.2'; // keep equal to manifest.json (tests/run.mjs checks)
 
   // ---- Tunables -----------------------------------------------------------
   const CFG = {
@@ -39,7 +39,7 @@
     hudHideMs: 2500,          // ...this long after the last movement
     hudPosition: 'top-left',  // corner OF THE VIDEO: top-left | top-right | bottom-left | bottom-right
                               // (the bottom corners sit on top of most players' controls)
-    hudTopOffset: 56,         // distance below the top edge, clear of the site's title bar
+    hudTopOffset: 84,         // distance below the top edge, clear of the site's title bar
     tickMs: 1000,             // HUD/gate tick, only runs while playing or holding
     maxPlayerBindTries: 20,   // stop looking for a player API after this many ticks
     // --- main-video autodetection ---
@@ -85,7 +85,7 @@
     upWait: 0, drainTicks: 0, endHist: [], fq: null, maxShown: 0, upBitrate: 0, bwDeferAt: 0,
     starveAt: 0, badWins: 0, lastVh: 0, vhChangedAt: -1e9, cpuWait: 0, lastCpuUp: -1e9,
     resumeAt: 0, noGate: false,     // resume watchdog / holds disabled for this video
-    hudVisible: false, hudUntil: 0, hudTimer: null, hudOff: false, hudXf: '',
+    hudVisible: false, hudAt: 0, hudUntil: 0, hudTimer: null, hudOff: false, hudXf: '',
     hudW: 0, hudH: 0,
   };
 
@@ -487,7 +487,7 @@
   // the player's menu is different: it stays, also on that site's next video.
   // The two are told apart by whether a click or key press came just before.
   const ourCaps = new WeakMap();   // hls instance -> { ours, site }: ceilings set by us and by the site
-  const pinStates = new WeakMap(); // hls instance -> { pick, loading, ceded, blind, raw }
+  const pinStates = new WeakMap(); // hls instance -> { pick, loading, ceded, fed, raw }
   const PICK_KEY = '__usb_quality_pick';
   let lastGesture = -1e9, gesturesWatched = false;
 
@@ -503,7 +503,7 @@
 
   function watchPins(h) {
     if (pinStates.has(h)) return pinStates.get(h);
-    const st = { pick: false, loading: false, ceded: 0, blind: false, raw: {} };
+    const st = { pick: false, loading: false, ceded: 0, fed: 0, raw: {} };
     pinStates.set(h, st);
     if (!gesturesWatched) {
       gesturesWatched = true;
@@ -532,7 +532,7 @@
             st.pick = true; savePick(heightOf(i));
           } else if (savedPick() && heightOf(i) === savedPick()) {
             st.pick = true;                                    // the site restored the user's choice
-          } else if (!st.pick && !st.blind && h.autoLevelEnabled !== false && st.ceded < 3) {
+          } else if (!st.pick && h.autoLevelEnabled !== false && st.ceded < 3) {
             st.ceded++;                                        // pinned by the site: stay automatic
             return;                                            // (but do not fight it for ever)
           }
@@ -545,6 +545,19 @@
     return st;
   }
 
+  // Download speed from the segments themselves, bits/s; 0 = nothing to go by.
+  function segmentSpeed(h) {
+    const done = [];
+    h.levels.forEach((l) => ((l.details && l.details.fragments) || []).forEach((f) => {
+      const s = f && f.stats, t = s && s.loading;
+      if (t && s.loaded > 50000 && t.end > t.start) done.push({ bytes: s.loaded, ms: t.end - t.start, end: t.end });
+    }));
+    done.sort((a, b) => b.end - a.end);
+    const last = done.slice(0, 5);
+    const ms = last.reduce((n, x) => n + x.ms, 0);
+    return ms ? Math.min(1e9, last.reduce((n, x) => n + x.bytes, 0) * 8000 / ms) : 0;
+  }
+
   // st: the pin state on plain hls.js sites; null on Vidstack, whose own menu
   // keeps track of what the user picked.
   function hlsControl(name, h, v, st) {
@@ -552,17 +565,37 @@
     const locked = () => (st ? st.pick : !isAuto());
     const put = (prop, i) => { if (st) st.raw[prop](i); else h[prop] = i; };
     const reapply = () => { if (S.ad && S.ad.key === h) { S.ad.forced = -1; S.applyTries = 0; } };
-    // a site with its own loader may never report speeds: the estimate then stays at its default
-    const measured = () => h.bandwidthEstimate > 0 && h.bandwidthEstimate !== h.config.abrEwmaDefaultEstimate;
+    // On sites with their own loader hls.js may never get a usable measurement.
+    // Its estimate then stays at the default, and it will not switch to a level
+    // above that however fast the line is. Work the speed out and pass it on.
+    const hlsMeasures = () => h.bandwidthEstimate > 0 && h.bandwidthEstimate !== h.config.abrEwmaDefaultEstimate;
+    const feedSpeed = (now) => {
+      if (!st || hlsMeasures() || now - st.fed < 5000) return;
+      const speed = segmentSpeed(h) * 0.8;
+      if (!speed || (st.fed && Math.abs(speed / h.bandwidthEstimate - 1) < 0.3)) return;
+      try { h.bandwidthEstimate = speed; st.fed = now; } catch (e) {} // no setter before hls.js 1.5
+    };
+    const measured = () => hlsMeasures() || !!(st && st.fed);
     let upTicks = 0, lastSwap = -1e9;
+    let goal = 0, base = 0, ours = 0;                          // forward buffer, seconds
+    // The byte budget buys more seconds at a lower bitrate: follow the level in use.
+    const fitGoal = () => {
+      if (!goal || !h.config) return;
+      const cur = h.config.maxBufferLength;
+      if (cur !== ours) base = cur;                            // set by the site
+      const used = isAuto() ? [h.currentLevel, h.nextAutoLevel] : [h.loadLevel];
+      const rate = Math.max(0, ...used.map((i) => (h.levels[i] && h.levels[i].bitrate) || 0));
+      ours = Math.max(base, Math.round(fitBuffer(goal, rate)));
+      if (cur !== ours) h.config.maxBufferLength = ours;
+    };
     return {
       name: name, key: h, locked: locked,
-      get abr() { return isAuto() && !(st && st.blind); },
+      get abr() { return isAuto(); },
       levels: () => h.levels.map((l) => ({ height: fullHeight(l), bitrate: l.bitrate || 0 })),
       set: (i, gentle) => {
         if (st && st.pick) return;
-        if (st && (st.blind || !isAuto())) {                   // no working automatic quality: force the level
-          if (!isAuto() && h.loadLevel === i) return;
+        if (st && !isAuto()) {                                 // pinned by the site, speed not known yet
+          if (!(S.netDrop + S.decodeDrop) || h.loadLevel <= i) return; // only step in to go lower
           put(gentle ? 'loadLevel' : 'nextLevel', i);          // gentle keeps what is buffered
           return;
         }
@@ -581,9 +614,8 @@
       // maxMaxBufferLength is left alone: hls.js lowers it when memory runs out
       deepen: (sec) => {
         if (navigator.deviceMemory <= 2) return;               // low-memory device: keep the site's setting
-        const top = h.levels[h.autoLevelCapping >= 0 ? h.autoLevelCapping : h.levels.length - 1];
-        const s = fitBuffer(sec, top && top.bitrate);
-        if (h.config && h.config.maxBufferLength < s) h.config.maxBufferLength = s;
+        goal = sec;
+        fitGoal();
       },
       live: () => {
         const l = h.levels[h.currentLevel >= 0 ? h.currentLevel : h.loadLevel];
@@ -591,17 +623,13 @@
       },
       stale: () => h.media !== v,
       refresh: () => {
+        fitGoal();
         if (locked()) return;
         const now = performance.now();
-        if (st && measured() && (st.blind || !isAuto())) {     // speed known: hand over to automatic
-          st.blind = false;
+        feedSpeed(now);
+        if (st && measured() && !isAuto()) {                   // speed known: hand over to automatic
           put('loadLevel', -1);
           S.netDrop = 0;
-          reapply();
-          return;
-        }
-        if (st && !st.blind && isAuto() && !measured() && bufferAhead(v) >= 10) {
-          st.blind = true;                                     // plays well but never measures: choose for it
           reapply();
           return;
         }
@@ -1088,6 +1116,9 @@
         if (S.ad && performance.now() - S.ad.setAt > 5000) { S.ad.forced = -1; S.ad.repeat = 0; S.applyTries = 0; }
         break;
     }
+    // A paused video still loads: show what arrived (the ticker is off then).
+    if (v.paused && S.hudVisible && !document.hidden &&
+        (e.type === 'loadedmetadata' || e.type === 'progress' || e.type === 'seeked')) updateHud(v);
   }
 
   const MEDIA_EVENTS = ['loadstart', 'loadedmetadata', 'play', 'playing', 'pause', 'ended', 'waiting', 'seeked', 'progress', 'volumechange'];
@@ -1320,6 +1351,8 @@
       updateHud(v);
       // a just-created badge must be painted transparent once, or it pops in without the fade
       if (fresh && hud) { hud.style.opacity = '0'; void hud.offsetWidth; applyHudVis(); }
+    } else if (performance.now() - S.hudAt > 500) {
+      updateHud(v); // no ticker while paused: keep the text current as the mouse moves
     }
     if (S.hudTimer === null) S.hudTimer = setTimeout(hudIdle, CFG.hudHideMs);
   }
@@ -1356,13 +1389,19 @@
     return q;
   }
 
-  // A plain file (or HLS played by the browser itself) is buffered by the
-  // browser, often only a few seconds ahead, and a page cannot change that. Say
+  // What kind of video this is. A plain file (or HLS played by the browser
+  // itself) is buffered by the browser, often only a few seconds ahead, and a page cannot change that. Say
   // so, or a low number looks like a fault. Players that feed the video
   // themselves use a blob: address.
   function sourceNote(v) {
     const src = v.currentSrc || '';
-    if (!/^https?:/i.test(src)) return '';
+    if (!src) return '';
+    if (!/^https?:/i.test(src)) {
+      const name = S.ad && S.ad.name;
+      let kind = { 'hls.js': 'HLS', vidstack: 'HLS', 'dash.js': 'DASH', youtube: 'YouTube' }[name] || 'stream';
+      if (name === 'shaka') try { kind = S.ad.key.getManifestType() || kind; } catch (e) {}
+      return '  |  ' + kind;
+    }
     const m = /\.(mp4|m4v|webm|mov|mkv|ogv|m3u8)$/i.exec(src.split(/[?#]/)[0]);
     const type = !m ? 'file' : /m3u8/i.test(m[1]) ? 'HLS' : m[1].toUpperCase();
     return '  |  ' + type + ' (browser buffer)';
@@ -1385,6 +1424,7 @@
       'v' + VERSION + '  |  quality: ' + qualityLabel(v) +
       '  |  buffer: ' + buf + 's ' + '|'.repeat(bar) + sourceNote(v) +
       (S.held ? '\nrebuffering…' : '');
+    S.hudAt = performance.now();
     const el = ensureHud();
     if (out !== S.lastHud) { // touch the DOM only when something changed
       S.lastHud = out; S.hudW = 0;

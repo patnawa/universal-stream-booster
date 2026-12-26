@@ -1,0 +1,8 @@
+<!doctype html><title>hls.js without speed measurements, pinned at 480p</title><link rel=icon href=data:,><style>video{width:1280px;height:720px}</style>
+<video id=v muted></video><script src=https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js></script>
+<script>
+var player = new Hls({ abrEwmaDefaultEstimate: 1000000 });
+Object.getPrototypeOf(player.abrController.bwEstimator).sample = () => {};
+player.on('hlsManifestParsed', () => { player.currentLevel = 2; v.play(); });
+player.loadSource('https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8'); player.attachMedia(v);
+</script>

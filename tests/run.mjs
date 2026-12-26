@@ -89,8 +89,9 @@ async function open(page, { extension = true } = {}) {
       const [x, y] = await js(`(() => { const r = document.querySelector('${sel}').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
       for (const type of ['mousePressed', 'mouseReleased']) await cdp('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
     };
+    const move = (x, y) => cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
     const speed = (mbit) => cdp('Network.emulateNetworkConditions', { offline: false, latency: mbit ? 80 : 0, downloadThroughput: mbit ? mbit * 125000 : -1, uploadThroughput: -1 });
-    return { js, state, until, click, speed, errors, close };
+    return { js, state, until, click, move, speed, errors, close };
   } catch (e) { await close(); throw e; }
 }
 
@@ -129,12 +130,31 @@ const tests = {
     if (s.player) throw new Error('unexpected player ' + s.player);
     return s.hud;
   },
+  // Paused, and the file arrives while the badge is already up: with the mouse
+  // moving, the badge must not keep its first, empty text.
+  mp4paused: async (b) => {
+    await b.until((s) => s.hud, 10000);
+    await b.js('load(); 0');
+    for (let i = 0; i < 40; i++) {
+      await b.move(300 + i * 5, 300);
+      await sleep(250);
+      const s = await b.state();
+      if (s.paused && /buffer: [1-9]\d*s .*MP4/.test(s.hud)) return s.hud;
+    }
+    throw new Error('stale badge: ' + JSON.stringify(await b.state()));
+  },
+  // hls.js gets no speed measurement and the site pins a low level: still reaches the top.
+  nospeed: async (b) => {
+    const s = await b.until((s) => s.height >= 1080 && s.auto, 40000);
+    if (!/HLS$/.test(s.hud)) throw new Error('badge does not say HLS: ' + s.hud);
+    return `480 -> 1080 in ${s.took}s`;
+  },
   // A quality the user clicks stays: under CPU trouble, on a slow network and on the next video.
   pick: async (b) => {
     const s = await start(b);
     const version = JSON.parse(read('extension/manifest.json')).version;
     if (!s.hud || !s.hud.startsWith('v' + version)) throw new Error('badge does not show the version: ' + s.hud);
-    if (/browser buffer/.test(s.hud)) throw new Error('hls.js video labelled as a plain file: ' + s.hud);
+    if (!/HLS$/.test(s.hud)) throw new Error('badge does not say HLS: ' + s.hud);
     if (s.hudTop < 40) throw new Error('badge is too high: ' + s.hudTop);
     await b.click('#q480');
     await b.until((s) => s.locked && s.height === 480, 15000);
