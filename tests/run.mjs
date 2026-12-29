@@ -35,12 +35,27 @@ function staticChecks() {
       ${grab('fullHeight')}${grab('pickLevel')} return pickLevel(ls.map((l)=>({height:fullHeight(l),bitrate:l.bitrate})))`)(film);
     if (got !== want) bad.push(`widescreen film on a ${screen}p screen: level ${got}, expected ${want}`);
   }
+
+  // download speed: one late answer does not count, a slow transfer or a server that is always late does
+  const speedOf = new Function('segs', `${grab('segmentSpeed')} return segmentSpeed({ levels: [{ details: { fragments:
+    segs.map(([wait, ms], i) => ({ stats: { loaded: 1e6, loading: { start: i * 1e4, first: i * 1e4 + wait, end: i * 1e4 + wait + ms } } })) } }] }) / 1e6`);
+  const quick = [10, 40];
+  for (const [what, segs, lo, hi] of [
+    ['one late answer', [quick, quick, quick, quick, [2700, 40]], 100, 200],
+    ['two late answers', [quick, quick, quick, [1200, 40], [2700, 40]], 100, 200],
+    ['slow transfers', Array(5).fill([10, 4000]), 1.5, 2.5],
+    ['line turned slow', [quick, quick, quick, quick, [10, 4000]], 5, 15],
+    ['always late', Array(5).fill([4000, 10]), 1.5, 2.5],
+  ]) {
+    const got = speedOf(segs);
+    if (!(got >= lo && got <= hi)) bad.push(`speed, ${what}: ${got} Mbit/s, expected ${lo}-${hi}`);
+  }
   return bad;
 }
 
 // ---- browser session ----
 let nextPort = 9700;
-async function open(page, { extension = true } = {}) {
+async function open(page, { extension = true, patch = (s) => s } = {}) {
   const port = nextPort++, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usbtest-'));
   const proc = spawn(browser, ['--headless=new', '--mute-audio', '--autoplay-policy=no-user-gesture-required',
     '--no-first-run', `--remote-debugging-port=${port}`, `--user-data-dir=${dir}`, 'about:blank'], { stdio: 'ignore' });
@@ -68,7 +83,7 @@ async function open(page, { extension = true } = {}) {
     if (extension) await cdp('Page.addScriptToEvaluateOnNewDocument', { source: early });
     await cdp('Page.navigate', { url: `http://localhost:${server.address().port}/${page}.html` });
     for (let i = 0; i < 40 && await js('document.readyState') !== 'complete'; i++) await sleep(250);
-    if (extension) await js(content.replace('const S = {', 'const S = window.__S = {'));
+    if (extension) await js(patch(content).replace('const S = {', 'const S = window.__S = {'));
     const state = async () => JSON.parse(await js(`(() => {
       const S = window.__S, v = S && S.video, a = S && S.ad;
       if (!v) return '{}';
@@ -130,6 +145,18 @@ const tests = {
     if (s.player) throw new Error('unexpected player ' + s.player);
     return s.hud;
   },
+  // Social feeds: no badge over the video, only a short note during a hold.
+  feed: async (b) => {
+    await b.until((s) => s.t > 2, 25000);
+    for (let i = 0; i < 8; i++) { await b.move(300 + i * 5, 300); await sleep(250); }
+    let s = await b.state();
+    if (s.hud) throw new Error('badge covers the video: ' + s.hud);
+    const hold = (on) => b.js(`__S.held = ${on}; document.dispatchEvent(new Event('fullscreenchange'));
+      (() => { const h = document.getElementById('universal-stream-booster-hud'); return h && h.style.opacity + h.textContent; })()`);
+    const during = await hold(true), after = await hold(false);
+    if (during !== '1rebuffering…' || !after.startsWith('0')) throw new Error('hold note: ' + during + ' / ' + after);
+    return 'no badge; note only during a hold';
+  },
   // Paused, and the file arrives while the badge is already up: with the mouse
   // moving, the badge must not keep its first, empty text.
   mp4paused: async (b) => {
@@ -170,7 +197,8 @@ const tests = {
     return 'kept, also on the next video; Auto hands back';
   },
 };
-const pageOf = { 'slow-pinned': 'react', 'slow-vidstack': 'vidstack', pick: 'react' };
+const pageOf = { 'slow-pinned': 'react', 'slow-vidstack': 'vidstack', pick: 'react', feed: 'mp4' };
+const patchOf = { feed: (s) => s.replace("noHudHosts: [", "noHudHosts: ['localhost', ") };
 
 const wanted = process.argv.slice(2), names = Object.keys(tests).filter((n) => !wanted.length || wanted.includes(n));
 const unknown = wanted.filter((n) => !tests[n]);
@@ -195,7 +223,7 @@ await Promise.all(Array.from({ length: PARALLEL }, async () => {
   while (queue.length) {
     const name = queue.shift(); let b;
     try {
-      b = await open(pageOf[name] || name);
+      b = await open(pageOf[name] || name, { patch: patchOf[name] });
       const note = await tests[name](b);
       console.log(`ok   ${name.padEnd(14)} ${note}`);
     } catch (e) {

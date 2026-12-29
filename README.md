@@ -55,11 +55,11 @@ will pause to load. Pick *Auto* to hand control back.
 ### Social feeds (X, Facebook, Instagram, TikTok, Reddit)
 
 These sites use private players, so quality is left to the site; the booster
-adds the HUD and, for videos of a minute or longer, the stall rebuffering.
+only adds the stall rebuffering, for videos of a minute or longer.
 Feed behaviour is handled explicitly:
 
-- the badge sits on the video it describes and follows it while scrolling;
-  it is hidden once that video leaves the screen
+- the stats badge is off, because it would cover the small videos; only a short
+  "rebuffering…" note shows during a hold (`noHudHosts` lists the sites)
 - muted autoplay loops are ignored until you unmute one
 - a rebuffer hold is dropped when the site pauses the video (scrolled away)
   or recycles the element for the next clip, so nothing resumes off-screen
@@ -98,6 +98,7 @@ extension.
 | `noHoldHosts` | `['fli.cx']` | Sites that refill after a stall themselves; the booster never pauses there. |
 | `minDurationSec` | `60` | Never hold videos shorter than this. |
 | `showHud` | `true` | Show the stats badge. |
+| `noHudHosts` | X, Facebook, Instagram, Threads, TikTok, Reddit | Sites without the stats badge. |
 | `hudAutoHide` | `true` | Fade the badge in when the mouse moves and out when it rests. `false` = always visible. |
 | `hudHideMs` | `2500` | How long after the last mouse movement the badge fades out. |
 | `hudTopOffset` | `84` | Distance in pixels between the top edge of the video and the badge. |

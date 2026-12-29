@@ -3,7 +3,7 @@
   if (window.__universalStreamBooster) return; // never double-install in one frame
   window.__universalStreamBooster = 12;
 
-  const VERSION = '3.8.2'; // keep equal to manifest.json (tests/run.mjs checks)
+  const VERSION = '3.8.3'; // keep equal to manifest.json (tests/run.mjs checks)
 
   // ---- Tunables -----------------------------------------------------------
   const CFG = {
@@ -35,6 +35,9 @@
     adaptive: true,           // shorten a hold according to the measured refill rate
     resumeAfterBuffer: true,  // auto-resume once the buffer target is reached
     showHud: true,            // floating stats badge (quality + buffer)
+    // social feeds: small videos the badge would cover, and no quality control to
+    // report on. Only a short "rebuffering…" note is shown there, during a hold.
+    noHudHosts: ['x.com', 'twitter.com', 'facebook.com', 'instagram.com', 'threads.com', 'threads.net', 'tiktok.com', 'reddit.com'],
     hudAutoHide: true,        // badge fades in when the mouse moves, out when it rests
     hudHideMs: 2500,          // ...this long after the last movement
     hudPosition: 'top-left',  // corner OF THE VIDEO: top-left | top-right | bottom-left | bottom-right
@@ -88,6 +91,9 @@
     hudVisible: false, hudAt: 0, hudUntil: 0, hudTimer: null, hudOff: false, hudXf: '',
     hudW: 0, hudH: 0,
   };
+
+  const onHost = (list) => list.some((h) => location.hostname === h || location.hostname.endsWith('.' + h));
+  const quietHud = onHost(CFG.noHudHosts);
 
   // ---- Helpers --------------------------------------------------------------
   function bufferAhead(v) {
@@ -550,11 +556,14 @@
     const done = [];
     h.levels.forEach((l) => ((l.details && l.details.fragments) || []).forEach((f) => {
       const s = f && f.stats, t = s && s.loading;
-      if (t && s.loaded > 50000 && t.end > t.start) done.push({ bytes: s.loaded, ms: t.end - t.start, end: t.end });
+      if (t && s.loaded > 50000 && t.end > t.start) done.push({ bytes: s.loaded, ms: t.end - t.start, wait: Math.max(0, t.first - t.start) || 0, end: t.end });
     }));
     done.sort((a, b) => b.end - a.end);
     const last = done.slice(0, 5);
-    const ms = last.reduce((n, x) => n + x.ms, 0);
+    // One late answer from the server is not a slow line: count no more than the
+    // usual wait. With a full buffer nothing would come along to correct it.
+    const usual = last.map((x) => x.wait).sort((a, b) => a - b)[last.length >> 1] || 0;
+    const ms = last.reduce((n, x) => n + x.ms - Math.max(0, x.wait - usual), 0);
     return ms ? Math.min(1e9, last.reduce((n, x) => n + x.bytes, 0) * 8000 / ms) : 0;
   }
 
@@ -1031,7 +1040,7 @@
     S.upWait = CFG.stepUpWaitMs; S.maxShown = 0; S.bwDeferAt = 0;
     S.starveAt = 0; S.badWins = 0; S.lastVh = 0; S.cpuWait = CFG.cpuRetryMs;
     S.resumeAt = 0;
-    S.noGate = CFG.noHoldHosts.some((h) => location.hostname === h || location.hostname.endsWith('.' + h));
+    S.noGate = onHost(CFG.noHoldHosts);
     S.userWantsPlay = !v.paused && !v.ended;
     // found mid-playback (extension loaded late, or took over from another
     // video): don't yank it. A video adopted on its own first 'play' still gates.
@@ -1281,7 +1290,7 @@
         'background:rgba(10,10,14,.85)', 'color:#e8e8ee',
         'font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace',
         'padding:6px 10px', 'border-radius:8px', 'pointer-events:none',
-        'border:1px solid rgba(255,255,255,.15)', 'min-width:150px',
+        'border:1px solid rgba(255,255,255,.15)', quietHud ? '' : 'min-width:150px',
         'white-space:pre', 'contain:layout paint style',
         // own compositor layer: a text change repaints this tiny badge only,
         // never the video underneath (matters on weak / integrated GPUs)
@@ -1303,7 +1312,7 @@
   // Never shown for a video that has scrolled out of view (feeds), except
   // while rebuffering.
   function hudShown() {
-    return S.held || (!S.hudOff && (!CFG.hudAutoHide || S.hudVisible));
+    return S.held || (!quietHud && !S.hudOff && (!CFG.hudAutoHide || S.hudVisible));
   }
 
   // The badge sits in a corner of the video itself, so on a feed full of
@@ -1314,7 +1323,7 @@
     if (!S.hudW) { S.hudW = hud.offsetWidth; S.hudH = hud.offsetHeight; } // measured once per text change
     const w = S.hudW, h = S.hudH, m = 12;
     let x = pos[1] === 'right' ? r.right - w - m : r.left + m;
-    let y = pos[0] === 'bottom' ? r.bottom - h - m : r.top + CFG.hudTopOffset;
+    let y = pos[0] === 'bottom' ? r.bottom - h - m : r.top + (quietHud ? m : CFG.hudTopOffset);
     x = Math.max(4, Math.min(x, window.innerWidth - w - 4));
     y = Math.max(4, Math.min(y, window.innerHeight - h - 4));
     const t = 'translate3d(' + Math.round(x) + 'px,' + Math.round(y) + 'px,0)';
@@ -1343,6 +1352,7 @@
     const v = S.video;
     if (!v || !CFG.showHud) return;
     if (!v.isConnected) { unbindVideo(); return; } // the page removed it (single-page navigation)
+    if (quietHud) return;
     if (!CFG.hudAutoHide) { updateHud(v); return; }
     S.hudUntil = performance.now() + CFG.hudHideMs;
     if (!S.hudVisible) {
@@ -1420,7 +1430,7 @@
     const buf = Math.round(bufferAhead(v)); // 1s granularity: fewer repaints
     const tgt = currentTarget();
     const bar = tgt > 0 ? Math.max(0, Math.min(10, Math.round((buf / tgt) * 10))) : 10;
-    const out =
+    const out = quietHud ? 'rebuffering…' :
       'v' + VERSION + '  |  quality: ' + qualityLabel(v) +
       '  |  buffer: ' + buf + 's ' + '|'.repeat(bar) + sourceNote(v) +
       (S.held ? '\nrebuffering…' : '');
